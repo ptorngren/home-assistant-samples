@@ -857,12 +857,15 @@ script:
             data:
               key: "{{ v_key }}"
             response_variable: pre_owner
-          - action: media_player.shuffle_set
-            target:
-              entity_id: "{{ pre_owner.account }}"
-            data:
-              shuffle: "{{ is_state('input_boolean.musiccast_shuffle', 'on') }}"
-            continue_on_error: true
+          # An idle Spotify account does not offer shuffle (feature bit 32768).
+          - if: "{{ (state_attr(pre_owner.account, 'supported_features') | int(0)) | bitwise_and(32768) > 0 }}"
+            then:
+              - action: media_player.shuffle_set
+                target:
+                  entity_id: "{{ pre_owner.account }}"
+                data:
+                  shuffle: "{{ is_state('input_boolean.musiccast_shuffle', 'on') }}"
+                continue_on_error: true
 
       # With shuffle and skip on, a library playlist opens at its first track and then
       # jumps to a random one. The group is muted from the request until the jump shows,
@@ -1022,12 +1025,14 @@ script:
                     data:
                       key: "{{ v_key }}"
                     response_variable: owner
-                  - action: media_player.shuffle_set
-                    target:
-                      entity_id: "{{ owner.account }}"
-                    data:
-                      shuffle: "{{ shuffle_on }}"
-                    continue_on_error: true
+                  - if: "{{ (state_attr(owner.account, 'supported_features') | int(0)) | bitwise_and(32768) > 0 }}"
+                    then:
+                      - action: media_player.shuffle_set
+                        target:
+                          entity_id: "{{ owner.account }}"
+                        data:
+                          shuffle: "{{ shuffle_on }}"
+                        continue_on_error: true
                 else:
                   - action: media_player.shuffle_set
                     target:
@@ -1076,12 +1081,14 @@ script:
                 data:
                   default: true
                 response_variable: default_resolved
-              - action: media_player.shuffle_set
-                target:
-                  entity_id: "{{ default_resolved.account }}"
-                data:
-                  shuffle: true
-                continue_on_error: true
+              - if: "{{ (state_attr(default_resolved.account, 'supported_features') | int(0)) | bitwise_and(32768) > 0 }}"
+                then:
+                  - action: media_player.shuffle_set
+                    target:
+                      entity_id: "{{ default_resolved.account }}"
+                    data:
+                      shuffle: true
+                    continue_on_error: true
               - if: "{{ skip_on }}"
                 then:
                   - wait_template: "{{ state_attr(master, 'shuffle') == true }}"
