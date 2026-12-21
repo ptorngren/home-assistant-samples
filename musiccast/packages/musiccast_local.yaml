@@ -43,7 +43,7 @@ input_number:
 
   # Outdoor temperature gate for the altan overlay automation.
   # 0 = DISABLED (no temperature gating). Otherwise the overlay only links altan
-  # when sensor.relax_baksidan_temperature is at or above this threshold.
+  # when sensor.relax_baksidan_live is at or above this threshold.
   altanmusik_temp_threshold:
     name: Altanmusik Temp
     min: 0
@@ -84,6 +84,14 @@ input_number:
     step: 1
     unit_of_measurement: s
     icon: mdi:timer-edit-outline
+
+input_text:
+  # Kitchen players muted by musiccast_stop_on_kitchen_tv, comma-separated, so the unmute
+  # touches only the players it muted. No initial: the list has to survive a restart,
+  # since the TV can stay on across one.
+  tv_kok_muted_players:
+    name: TV Kök muted players
+    max: 255
 
 automation:
   # Debug: log MC attribute changes, excluding media_position noise.
@@ -268,7 +276,7 @@ automation:
         value_template: >
           {% set threshold = states('input_number.altanmusik_temp_threshold') | float(0) %}
           {{ threshold == 0
-             or states('sensor.relax_baksidan_temperature') | float(-99) >= threshold
+             or states('sensor.relax_baksidan_live') | float(-99) >= threshold
              or is_state('light.ppu1_altanbelysning', 'on') }}
     actions:
       # Block feedback loops while restructuring the group (same guard as musiccast_toggle_link)
@@ -528,47 +536,81 @@ automation:
             - media_player.skidverkstad
     mode: single
 
-  # Kitchen TV automation
+  # Kitchen TV turned on -> silence the kitchen
+  # ------------------------------------------
+  # media_player.tv_kok is the TV's Android TV Remote entity, and it reports real power:
+  # on, off, or unavailable when the TV is off the network. The same TV's Google Cast
+  # entity (media_player.tv_kok_cast) reads idle whenever the TV is merely reachable, so
+  # it cannot tell someone switching the TV on from the TV reappearing on the network.
+  #
+  # Kitchen master: the scenario is turned off as a whole, as from the dashboard; muting
+  # the master would leave every other room linked to a player nobody hears.
+  # Kitchen members: muted, not unlinked, so the scenario plays on elsewhere and nothing
+  # tries to re-link them. Players already muted are left out of the record, so a
+  # player muted by hand stays muted when the TV goes off.
   - id: musiccast_stop_on_kitchen_tv
     alias: "MusicCast: Stop music when kitchen TV turns on"
-    description: "Stop music playback when Android TV in kitchen is powered on"
+    description: "Silence the kitchen players when the kitchen TV is powered on"
     mode: single
     triggers:
       - trigger: state
-        entity_id: media_player.smart_koks_tv
-        to:
-          - "playing"
-          - "paused"
-          - "idle"
-    action:
+        entity_id: media_player.tv_kok
+        to: 'on'
+    variables:
+      kitchen: ['media_player.kok', 'media_player.kok_lilla']
+      scenario: "{{ states('input_text.musiccast_active_scenario') }}"
+      sc: "{{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}) }}"
+      master: "{{ sc.get('master', '') }}"
+      # Kitchen players that are scenario members and still in the master's group.
+      kitchen_members: >-
+        {{ kitchen | select('in', sc.get('players', []))
+           | select('in', state_attr(master, 'group_members') or [])
+           | reject('eq', master) | list if master else [] }}
+    actions:
       - choose:
-          # Case 1: Active scenario includes kitchen players
           - conditions:
               - condition: template
-                value_template: >
-                  {%- set scenario = states('input_text.musiccast_active_scenario') -%}
-                  {%- set players = (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('players', []) -%}
-                  {{ 'media_player.kok' in players or 'media_player.kok_lilla' in players }}
+                value_template: "{{ master in kitchen }}"
             sequence:
               - action: system_log.write
                 data:
-                  message: >
-                    MusicCast: Kitchen TV powered on while {{ states('input_text.musiccast_active_scenario') }} scenario is playing.
-                    Stopping music.
+                  message: "MusicCast: Kitchen TV powered on while {{ scenario }} is playing from {{ master }}. Turning the scenario off."
+                  level: info
+                  logger: musiccast
+              - action: script.musiccast_scenario_toggle
+                data:
+                  scenario: "{{ scenario }}"
+
+          - conditions:
+              - condition: template
+                value_template: "{{ kitchen_members | length > 0 }}"
+            sequence:
+              - variables:
+                  recorded: "{{ states('input_text.tv_kok_muted_players').split(',') | select('match', 'media_player\\.') | list }}"
+                  to_mute: >-
+                    {{ expand(kitchen_members) | rejectattr('attributes.is_volume_muted', 'eq', true)
+                       | map(attribute='entity_id') | list }}
+              - condition: template
+                value_template: "{{ to_mute | length > 0 }}"
+              # Recorded before muting: if the mute call raises, the record still covers
+              # the players, and unmuting one that never muted is harmless.
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.tv_kok_muted_players
+                data:
+                  value: "{{ (recorded + to_mute) | unique | join(',') }}"
+              - action: media_player.volume_mute
+                target:
+                  entity_id: "{{ to_mute }}"
+                data:
+                  is_volume_muted: true
+              - action: system_log.write
+                data:
+                  message: "MusicCast: Kitchen TV powered on while {{ scenario }} is playing. Muted {{ to_mute | join(', ') }}."
                   level: info
                   logger: musiccast
 
-              # Stop music on all kitchen players
-              - action: media_player.media_stop
-                continue_on_error: true
-                target:
-                  entity_id:
-                    - media_player.kok
-                    - media_player.kok_lilla
-
-              # Clear active scenario
-              - action: script.musiccast_clear_scenario
-        # Fallback: No kitchen scenario active - turn off kitchen speakers individually
+        # No scenario with kitchen players: turn the kitchen speakers off.
         default:
           - action: system_log.write
             data:
@@ -581,3 +623,68 @@ automation:
               entity_id:
                 - media_player.kok
                 - media_player.kok_lilla
+
+  # Unmute the kitchen players the TV muted
+  # ---------------------------------------
+  # Only players that are on are unmuted: unmuting a player that is off can wake it.
+  # One still off stays recorded and is unmuted when it next powers on, unless the TV
+  # is on at that moment. Without that, a scenario ending while the TV is on would
+  # leave the kitchen muted into the next one, since nothing else in the package
+  # ever unmutes a player.
+  - id: musiccast_unmute_after_kitchen_tv
+    alias: "MusicCast: Unmute kitchen after TV"
+    description: "Unmute the kitchen players the kitchen TV muted, once the TV is off, the scenario changes, or the player powers on again"
+    mode: queued
+    max: 5
+    triggers:
+      # From 'on' only: the TV dropping off the network and returning runs
+      # off -> unavailable -> off and must not count as being switched off.
+      - trigger: state
+        id: tv_off
+        entity_id: media_player.tv_kok
+        from: 'on'
+        to: 'off'
+      - trigger: state
+        id: scenario
+        entity_id: input_text.musiccast_active_scenario
+      - trigger: state
+        id: player_on
+        entity_id:
+          - media_player.kok
+          - media_player.kok_lilla
+        from: 'off'
+        not_to:
+          - 'unavailable'
+          - 'unknown'
+    variables:
+      recorded: "{{ states('input_text.tv_kok_muted_players').split(',') | select('match', 'media_player\\.') | list }}"
+    conditions:
+      - condition: template
+        value_template: "{{ recorded | length > 0 }}"
+      # A kitchen player powering on while the TV is on stays muted.
+      - condition: template
+        value_template: "{{ trigger.id != 'player_on' or not is_state('media_player.tv_kok', 'on') }}"
+    actions:
+      - variables:
+          to_unmute: >-
+            {{ expand(recorded) | rejectattr('state', 'in', ['off', 'unavailable', 'unknown'])
+               | map(attribute='entity_id') | list }}
+      - condition: template
+        value_template: "{{ to_unmute | length > 0 }}"
+      # Unmuted before the record is trimmed: if the call raises, the players stay
+      # recorded and the next trigger tries again.
+      - action: media_player.volume_mute
+        target:
+          entity_id: "{{ to_unmute }}"
+        data:
+          is_volume_muted: false
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.tv_kok_muted_players
+        data:
+          value: "{{ recorded | reject('in', to_unmute) | join(',') }}"
+      - action: system_log.write
+        data:
+          message: "MusicCast: Unmuted {{ to_unmute | join(', ') }} after the kitchen TV ({{ trigger.id }})."
+          level: info
+          logger: musiccast

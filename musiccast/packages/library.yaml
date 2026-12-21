@@ -1,0 +1,1607 @@
+# ---------------------------------------------------------------------------
+# MUSICCAST LIBRARY - sources outside the players' favorites
+# ---------------------------------------------------------------------------
+# One list of typed source keys (spotify:playlist:…, server:…) with user labels, shared by
+# all scenarios: data/library.csv, written by library_persistor.py, read by
+# sensor.musiccast_library. Every change goes through script.musiccast_library_write,
+# which refreshes the sensor; removing a key also drops it from every scenario's
+# presets_*.csv.
+#
+# Any typed key, favorites included, plays through script.musiccast_play_source, which
+# hands it to the type's own play script (contract at the script).
+
+# -----------------------------------------------------------------------------
+# SHELL COMMANDS
+# -----------------------------------------------------------------------------
+shell_command:
+  # Change one library row. Takes: op (add | set_label | remove), key, value
+  # (the label for add and set_label, unused for remove), account (add only; may be blank).
+  # Refusals exit 1 with the reason on stderr; library_persistor.py lists them.
+  musiccast_library_write: 'python3 -B /config/packages/musiccast/library_persistor.py "{{ op }}" "{{ key | base64_encode }}" "{{ value | base64_encode }}" "{{ account | default('''') | base64_encode }}"'
+
+  # Change one person -> Spotify account line. Takes: op (add | set | remove | set_default),
+  # person, account (add and set only). Refusals exit 1 with the reason on stderr;
+  # spotify_accounts_persistor.py lists them.
+  musiccast_write_spotify_accounts: 'python3 -B /config/packages/musiccast/spotify_accounts_persistor.py "{{ op }}" "{{ person | base64_encode }}" "{{ account | default('''') | base64_encode }}"'
+
+  # Play a Server menu path on a player through its Server input. Takes: ip, path ("<server>/<menu
+  # names>/…"). Output on stdout: {sent} or {ok, reason}; play_server.py.
+  # -B: no __pycache__ beside the package's scripts.
+  musiccast_play_server: 'python3 -B /config/packages/musiccast/play_server.py "{{ ip }}" "{{ path | base64_encode }}"'
+
+  # The Server menu path of what a player plays, rebuilt from its menu (put back afterwards).
+  # Takes: ip. Output on stdout: {ok, path, track} or {ok, reason}; get_playing_server.py.
+  musiccast_get_playing_server: 'python3 -B /config/packages/musiccast/get_playing_server.py "{{ ip }}"'
+
+  # Move a player's Server menu to a folder by name. Takes: ip, path ("<server>/<menu
+  # names>"). Output on stdout: {ok, path, depth} or {ok, reason}; walk_server.py.
+  musiccast_walk_server: 'python3 -B /config/packages/musiccast/walk_server.py "{{ ip }}" "{{ path | base64_encode }}"'
+
+  # What a Spotify account plays, as a library key. Takes: account (entity_id).
+  # Output on stdout: {ok, key, name} or {ok, reason}; get_playing_spotify.sh.
+  musiccast_get_playing_spotify: 'bash /config/packages/musiccast/get_playing_spotify.sh "{{ account }}"'
+
+  # Play a Net Radio station on a player through its Net Radio input. Takes: ip, logo_id
+  # (Airable thumbnail id), name (as playback reports it). Output on stdout: {sent} or
+  # {ok, reason}; play_netradio.py.
+  musiccast_netradio_play: 'python3 -B /config/packages/musiccast/play_netradio.py "{{ ip }}" "{{ logo_id }}" "{{ name | base64_encode }}"'
+
+  # The top entry of a player's recently played list. Takes: ip.
+  # Output on stdout: {ok, input, text, albumart_url} or {ok, reason}; get_recent_netradio.py.
+  musiccast_get_recent_netradio: 'python3 -B /config/packages/musiccast/get_recent_netradio.py "{{ ip }}"'
+
+# -----------------------------------------------------------------------------
+# SCRIPTS
+# -----------------------------------------------------------------------------
+script:
+  # Shows the outcome of a library action: a 5 s popup on the calling browser (browser_id
+  # from browser_mod's fire-dom-event), else a persistent notification. kind is the
+  # ha-alert type (info, success, warning, error); message is markdown.
+  musiccast_notify:
+    alias: "MusicCast: Show a library outcome"
+    mode: parallel
+    fields:
+      browser_id:
+        description: "browser_mod browser to show the popup on; blank = persistent notification"
+        example: "THIS"
+      title:
+        description: "Heading"
+        example: "MusicCast: saved"
+      kind:
+        description: "ha-alert type: info, success, warning or error"
+        example: "success"
+      message:
+        description: "Markdown text"
+        example: "Saved **Jazz** to the library."
+    sequence:
+      - action: "{{ 'browser_mod.popup' if browser_id | default('') != '' else 'persistent_notification.create' }}"
+        data: >-
+          {{ {'browser_id': browser_id, 'title': title, 'content': {'type': 'markdown', 'content': '<ha-alert alert-type="' ~ kind ~ '">\n\n' ~ message ~ '\n\n</ha-alert>'}, 'timeout': 5000}
+             if browser_id | default('') != '' else
+             {'notification_id': 'musiccast_save_source', 'title': title, 'message': message} }}
+
+  # Decides whether the heading-hold saves may add to the library, before they read what
+  # plays. Refused: a favorite playing on the active scenario's master (favorites belong
+  # to their player). A refusal shows why like the saves' own refusals and returns
+  # {valid: false}; otherwise nothing shows and it returns {valid: true}.
+  musiccast_validate_library_save:
+    alias: "MusicCast: Validate a library save"
+    mode: parallel
+    fields:
+      browser_id:
+        description: "browser_mod browser to show a refusal on; blank = persistent notification"
+        example: "THIS"
+    sequence:
+      - variables:
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+          result:
+            valid: "{{ not (states('input_text.musiccast_active_source') is match('preset:\\d+$') and master != '' and is_state(master, 'playing')) }}"
+
+      - if: "{{ not result.valid }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: warning
+              message: >-
+                **{{ states('input_text.musiccast_active_source_caption') or states('input_text.musiccast_active_source') }}**
+                is a favorite on {{ state_attr(master, 'friendly_name') or master }}; favorites stay on their player
+                and are not saved to the library.
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+
+      - stop: "Validated"
+        response_variable: result
+
+  # Saves what the calling user's Spotify account (musiccast_resolve_spotify_account) plays
+  # into the library, with that account as the entry's owner, labelled with Spotify's name
+  # (for a playlist the name the account entity shows, else the key, when that lookup fails).
+  # The outcome (saved, or why not) shows in a 5 s popup on the calling browser
+  # (browser_id from browser_mod's fire-dom-event), else in a persistent notification.
+  # A hold while a save runs is answered, not dropped.
+  musiccast_save_spotify:
+    alias: "MusicCast: Save the playing Spotify source"
+    mode: parallel
+    max: 3
+    fields:
+      browser_id:
+        description: "browser_mod browser to show the outcome on; absent = persistent notification"
+        example: "THIS"
+    sequence:
+      - if: "{{ state_attr('script.musiccast_save_spotify', 'current') | int(0) > 1 }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: info
+              message: "Still reading what plays for the previous hold."
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+          - stop: "Save already running"
+
+      - action: script.musiccast_validate_library_save
+        data:
+          browser_id: "{{ browser_id | default('') }}"
+        response_variable: validation
+      - if: "{{ not validation.valid }}"
+        then:
+          - stop: "Save refused"
+
+      - action: script.musiccast_resolve_spotify_account
+        response_variable: resolved
+      - variables:
+          account: "{{ resolved.account }}"
+
+      - action: shell_command.musiccast_get_playing_spotify
+        data:
+          account: "{{ account }}"
+        response_variable: playing_response
+        continue_on_error: true
+
+      - variables:
+          playing: >-
+            {% set out = playing_response.stdout if playing_response is defined else '' %}
+            {{ out | from_json if out | length > 0 else {'ok': false, 'reason': 'no response from get_playing_spotify.sh'} }}
+          existing: >-
+            {% set ns = namespace(label='') %}
+            {% for row in state_attr('sensor.musiccast_library', 'items') or [] %}
+              {% if row.key == playing.get('key') %}{% set ns.label = row.label %}{% endif %}
+            {% endfor %}
+            {{ ns.label }}
+
+      - if: "{{ not playing.ok or existing != '' }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: warning
+              message: >-
+                {% if not playing.ok %}{{ playing.reason }}.
+                {% else %}Already in the library as **{{ existing }}**.{% endif %}
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+          - stop: "Nothing saved"
+
+      - action: script.musiccast_library_write
+        data:
+          op: add
+          key: "{{ playing.key }}"
+          account: "{{ account }}"
+          browser_id: "{{ browser_id | default('') }}"
+          label: >-
+            {% if playing.name != '' %}{{ playing.name }}
+            {% elif playing.key.startswith('spotify:playlist:') and state_attr(account, 'media_playlist') %}{{ state_attr(account, 'media_playlist') }}
+            {% else %}{{ playing.key }}{% endif %}
+
+      - variables:
+          title: "MusicCast: saved"
+          kind: success
+          message: >-
+            Saved **{{ (state_attr('sensor.musiccast_library', 'items') or [])
+                       | selectattr('key', 'eq', playing.key) | map(attribute='label') | first | default(playing.key) }}** to the library.
+      - action: script.musiccast_notify
+        data:
+          browser_id: "{{ browser_id | default('') }}"
+          title: "{{ title }}"
+          kind: "{{ kind }}"
+          message: "{{ message }}"
+
+      # The saved key is what plays; when it plays on the active scenario's master it
+      # becomes the active source, so the row highlight and caption follow.
+      - variables:
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+      - if: "{{ master != '' and is_state_attr(master, 'source', 'Spotify') }}"
+        then:
+          - action: script.musiccast_set_source
+            data:
+              source: "{{ playing.key }}"
+              caption: >-
+                {{ (state_attr('sensor.musiccast_library', 'items') or [])
+                   | selectattr('key', 'eq', playing.key) | map(attribute='label') | first | default(playing.key) }}
+
+  # Points the calling user's Spotify account at the active scenario's master, then opens Spotify's web
+  # player in a new tab of the calling browser (browser_id from browser_mod's fire-dom-event).
+  # HA's own media browser lists only the first 48 playlists; the web player lists all.
+  # A master not among Spotify's devices ends in a notice and opens nothing.
+  musiccast_browse_spotify:
+    alias: "MusicCast: Browse Spotify on the master"
+    mode: single
+    fields:
+      browser_id:
+        description: "browser_mod browser to open the media browser in"
+        example: "THIS"
+    sequence:
+      - action: script.musiccast_resolve_spotify_account
+        response_variable: resolved
+      - variables:
+          account: "{{ resolved.account }}"
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+
+      - action: script.musiccast_spotify_device
+        data:
+          account: "{{ account }}"
+          master: "{{ master }}"
+        response_variable: found
+
+      - if: "{{ found.device == '' }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: musiccast_browse_spotify
+              title: "MusicCast: Spotify not opened"
+              message: "{{ state_attr(master, 'friendly_name') or master }} is not among Spotify's devices."
+          - stop: "Master not listed"
+
+      # A pick in the web player cannot be seen, and one on the same input as a playing
+      # favorite would leave that favorite's key standing: the key is blanked so the
+      # heading's save is not refused. The caption stays.
+      - if: "{{ states('input_text.musiccast_active_source') is match('preset:\\d+$') }}"
+        then:
+          - action: script.musiccast_set_source
+            data:
+              caption: "{{ states('input_text.musiccast_active_source_caption') }}"
+
+      - action: media_player.select_source
+        target:
+          entity_id: "{{ account }}"
+        data:
+          source: "{{ found.device }}"
+
+      - action: browser_mod.javascript
+        data:
+          browser_id: "{{ browser_id }}"
+          code: "window.open('https://open.spotify.com', '_blank')"
+
+  # Opens HA's Media page on the active scenario's master at its Server menu (the media
+  # servers the player reaches by DLNA), in a new tab of the calling browser (browser_id
+  # from browser_mod's fire-dom-event). With input_text.musiccast_server_browse_root set,
+  # the master's menu is first walked to that folder and the page opens there (`<>0` = the
+  # menu's current folder); a failed walk ends in a notice and the page opens at the Server
+  # input's top.
+  musiccast_browse_server:
+    alias: "MusicCast: Browse Server on the master"
+    mode: single
+    fields:
+      browser_id:
+        description: "browser_mod browser to open the Media page in"
+        example: "THIS"
+    sequence:
+      - variables:
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+          root: "{{ states('input_text.musiccast_server_browse_root') | trim if states('input_text.musiccast_server_browse_root') not in ['unknown', 'unavailable'] else '' }}"
+
+      # A pick on the Media page on the same input as a playing favorite would leave that
+      # favorite's key standing: the key is blanked so the heading's save is not refused.
+      # The caption stays.
+      - if: "{{ states('input_text.musiccast_active_source') is match('preset:\\d+$') }}"
+        then:
+          - action: script.musiccast_set_source
+            data:
+              caption: "{{ states('input_text.musiccast_active_source_caption') }}"
+
+      - if: "{{ root != '' }}"
+        then:
+          - action: shell_command.musiccast_walk_server
+            data:
+              ip: "{{ (state_attr('sensor.musiccast_player_ips', 'by_entity') or {}).get(master.split('.')[1] if '.' in master else '', 'unknown') }}"
+              path: "{{ root }}"
+            response_variable: walk_response
+            continue_on_error: true
+
+      - variables:
+          walk: >-
+            {% set out = walk_response.get('stdout', '') | trim if walk_response is defined and walk_response is mapping else '' %}
+            {{ out | from_json if out.startswith('{') else {'ok': false, 'reason': 'walk_server.py gave no answer'} }}
+          target: "{{ 'list:server:' ~ walk.depth ~ ':%3C%3E0' if root != '' and walk.ok else 'input:server' }}"
+
+      - if: "{{ root != '' and not walk.ok }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: musiccast_browse_server
+              title: "MusicCast: Server browse root not reached"
+              message: "{{ walk.reason }}; opened at the top of Server instead. Check the Server browse root in Settings."
+
+      - action: browser_mod.javascript
+        data:
+          browser_id: "{{ browser_id }}"
+          code: "window.open('/media-browser/{{ master }}/directory,{{ target }}', '_blank')"
+
+  # Saves the Server folder the active master plays from into the library, labelled with
+  # its last path segment. The path is read back from the master's Server menu
+  # (get_playing_server.py), which puts it back afterwards; a menu browsed on after the pick
+  # gives the folder browsed to. The outcome (saved, or why not) shows like
+  # musiccast_save_spotify's; a hold while a save runs is answered, not dropped.
+  musiccast_save_server:
+    alias: "MusicCast: Save the last Server selection"
+    mode: parallel
+    max: 3
+    fields:
+      browser_id:
+        description: "browser_mod browser to show the outcome on; absent = persistent notification"
+        example: "THIS"
+    sequence:
+      - if: "{{ state_attr('script.musiccast_save_server', 'current') | int(0) > 1 }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: info
+              message: "Still reading what plays for the previous hold."
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+          - stop: "Save already running"
+
+      - action: script.musiccast_validate_library_save
+        data:
+          browser_id: "{{ browser_id | default('') }}"
+        response_variable: validation
+      - if: "{{ not validation.valid }}"
+        then:
+          - stop: "Save refused"
+
+      - variables:
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+
+      - action: shell_command.musiccast_get_playing_server
+        data:
+          ip: "{{ (state_attr('sensor.musiccast_player_ips', 'by_entity') or {}).get(master.split('.')[1] if '.' in master else '', 'unknown') }}"
+        response_variable: playing_response
+        continue_on_error: true
+
+      - variables:
+          playing: >-
+            {% set out = playing_response.get('stdout', '') | trim if playing_response is defined and playing_response is mapping else '' %}
+            {{ out | from_json if out.startswith('{') else {'ok': false, 'reason': 'get_playing_server.py gave no answer'} }}
+          key: "{{ 'server:' ~ playing.path if playing.ok else '' }}"
+          label: "{{ playing.path.split('/') | last if playing.ok else '' }}"
+          existing: >-
+            {{ (state_attr('sensor.musiccast_library', 'items') or [])
+               | selectattr('key', 'eq', key) | map(attribute='label') | first | default('') }}
+
+      - if: "{{ not playing.ok or existing != '' }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: warning
+              message: >-
+                {% if not playing.ok %}{{ playing.reason }}.
+                {% else %}Already in the library as **{{ existing }}**.{% endif %}
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+          - stop: "Nothing saved"
+
+      - action: script.musiccast_library_write
+        data:
+          op: add
+          key: "{{ key }}"
+          label: "{{ label }}"
+          browser_id: "{{ browser_id | default('') }}"
+
+      - variables:
+          title: "MusicCast: saved"
+          kind: success
+          message: "Saved **{{ label }}** to the library."
+      - action: script.musiccast_notify
+        data:
+          browser_id: "{{ browser_id | default('') }}"
+          title: "{{ title }}"
+          kind: "{{ kind }}"
+          message: "{{ message }}"
+
+      # When the master is on Server, the saved key becomes the active source, so the
+      # row highlight and caption follow.
+      - if: "{{ master != '' and is_state_attr(master, 'source', 'Server') }}"
+        then:
+          - action: script.musiccast_set_source
+            data:
+              source: "{{ key }}"
+              caption: "{{ label }}"
+
+  # Saves the active master's most recently played entry into the library when it is a
+  # Net Radio station, also one played outside HA. Key netradio:<logo id>:<played name>,
+  # label the played name without its " (<city>/<language>)" suffix. The outcome (saved,
+  # or why not) shows like musiccast_save_spotify's; a hold while a save runs is answered,
+  # not dropped.
+  musiccast_save_netradio:
+    alias: "MusicCast: Save the last Net Radio station"
+    mode: parallel
+    max: 3
+    fields:
+      browser_id:
+        description: "browser_mod browser to show the outcome on; absent = persistent notification"
+        example: "THIS"
+    sequence:
+      - if: "{{ state_attr('script.musiccast_save_netradio', 'current') | int(0) > 1 }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: info
+              message: "Still reading what plays for the previous hold."
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+          - stop: "Save already running"
+
+      - action: script.musiccast_validate_library_save
+        data:
+          browser_id: "{{ browser_id | default('') }}"
+        response_variable: validation
+      - if: "{{ not validation.valid }}"
+        then:
+          - stop: "Save refused"
+
+      - variables:
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+
+      - action: shell_command.musiccast_get_recent_netradio
+        data:
+          ip: "{{ (state_attr('sensor.musiccast_player_ips', 'by_entity') or {}).get(master.split('.')[1] if '.' in master else '', 'unknown') }}"
+        response_variable: recent_response
+        continue_on_error: true
+
+      - variables:
+          recent: >-
+            {% set out = recent_response.get('stdout', '') | trim if recent_response is defined and recent_response is mapping else '' %}
+            {{ out | from_json if out.startswith('{') else {'ok': false, 'reason': 'get_recent_netradio.py gave no answer'} }}
+          logo_id: "{{ recent.get('albumart_url', '') | regex_findall_index('/(\\d+)\\.png$') if recent.get('albumart_url', '') is search('/\\d+\\.png$') else '' }}"
+          name: "{{ recent.get('text', '') }}"
+          key: "{{ 'netradio:' ~ logo_id ~ ':' ~ name }}"
+          label: "{{ name | regex_replace(' \\([^()]*/[^()]*\\)$', '') }}"
+          existing: >-
+            {{ (state_attr('sensor.musiccast_library', 'items') or [])
+               | selectattr('key', 'eq', key) | map(attribute='label') | first | default('') }}
+
+      - if: "{{ not recent.ok or recent.get('input') != 'net_radio' or logo_id == '' or name == '' or existing != '' }}"
+        then:
+          - variables:
+              title: "MusicCast: nothing saved"
+              kind: warning
+              message: >-
+                {% if not recent.ok %}{{ recent.reason }}.
+                {% elif recent.get('input') != 'net_radio' %}The last thing played on {{ state_attr(master, 'friendly_name') or master }} is not a Net Radio station.
+                {% elif logo_id == '' or name == '' %}The last Net Radio station has no logo id or name to find it again by.
+                {% else %}Already in the library as **{{ existing }}**.{% endif %}
+          - action: script.musiccast_notify
+            data:
+              browser_id: "{{ browser_id | default('') }}"
+              title: "{{ title }}"
+              kind: "{{ kind }}"
+              message: "{{ message }}"
+          - stop: "Nothing saved"
+
+      - action: script.musiccast_library_write
+        data:
+          op: add
+          key: "{{ key }}"
+          label: "{{ label }}"
+          browser_id: "{{ browser_id | default('') }}"
+
+      - variables:
+          title: "MusicCast: saved"
+          kind: success
+          message: "Saved **{{ label }}** to the library."
+      - action: script.musiccast_notify
+        data:
+          browser_id: "{{ browser_id | default('') }}"
+          title: "{{ title }}"
+          kind: "{{ kind }}"
+          message: "{{ message }}"
+
+      # When the master is on Net Radio, the saved key becomes the active source, so the
+      # row highlight and caption follow.
+      - if: "{{ master != '' and is_state_attr(master, 'source', 'Net Radio') }}"
+        then:
+          - action: script.musiccast_set_source
+            data:
+              source: "{{ key }}"
+              caption: "{{ label }}"
+
+  # Opens HA's Media page on the active scenario's master at its Net Radio menu, in a new
+  # tab of the calling browser (browser_id from browser_mod's fire-dom-event).
+  musiccast_browse_netradio:
+    alias: "MusicCast: Browse Net Radio on the master"
+    mode: single
+    fields:
+      browser_id:
+        description: "browser_mod browser to open the Media page in"
+        example: "THIS"
+    sequence:
+      - variables:
+          master: >-
+            {% set scenario = states('input_text.musiccast_active_scenario') %}
+            {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
+      - action: browser_mod.javascript
+        data:
+          browser_id: "{{ browser_id }}"
+          code: "window.open('/media-browser/{{ master }}/directory,input:net_radio', '_blank')"
+
+  musiccast_library_write:
+    alias: "MusicCast: Change the source library"
+    description: >
+      Add, relabel, set randomize for or remove a library source, then refresh the library sensor.
+      Removing a source also drops its marks from every scenario.
+    mode: queued
+    fields:
+      op:
+        description: "add, set_label, set_randomize or remove"
+        example: "add"
+      key:
+        description: "Typed source key, <type>:<rest>"
+        example: "spotify:playlist:4xE116cHlNcor2UhzbNShy"
+      label:
+        description: "Name shown on the dashboard (add, set_label)"
+        example: "Soft Caribbean Beach"
+      account:
+        description: "Spotify account (entity_id) that owns a spotify: key (add; optional)"
+        example: "media_player.spotify_alice"
+      randomize:
+        description: "X = excluded unless a scenario includes it, blank = included (set_randomize)"
+        example: "X"
+      browser_id:
+        description: "Report a refusal: on this browser_mod browser, or blank for a persistent notification; absent = log only"
+        example: "THIS"
+    sequence:
+      - action: shell_command.musiccast_library_write
+        data:
+          op: "{{ op }}"
+          key: "{{ key | default('') }}"
+          value: "{{ randomize | default('') if op == 'set_randomize' else label | default('') }}"
+          account: "{{ account | default('') }}"
+        response_variable: write_result
+        continue_on_error: true
+
+      - if: "{{ write_result is not defined or write_result.returncode != 0 }}"
+        then:
+          - action: system_log.write
+            data:
+              level: error
+              logger: musiccast.library
+              message: >
+                MusicCast: library {{ op }} {{ key | default('') }} refused:
+                {{ write_result.stderr if write_result is defined else 'no response from library_persistor.py' }}
+          - if: "{{ browser_id is defined }}"
+            then:
+              - variables:
+                  title: "MusicCast: nothing saved"
+                  kind: warning
+                  message: "{{ (write_result.stderr if write_result is defined else 'no response from library_persistor.py') | trim }}"
+              - action: script.musiccast_notify
+                data:
+                  browser_id: "{{ browser_id }}"
+                  title: "{{ title }}"
+                  kind: "{{ kind }}"
+                  message: "{{ message }}"
+          - stop: "Library write refused"
+            error: true
+
+      - if: "{{ op == 'remove' }}"
+        then:
+          # The locks sensor is the index of which scenarios hold a mark for the key.
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.musiccast_randomization_locks
+
+          - variables:
+              holding: >
+                {% set ns = namespace(found=[]) %}
+                {% for scenario, codes in (state_attr('sensor.musiccast_randomization_locks', 'states') or {}).items() %}
+                  {% if key in codes %}{% set ns.found = ns.found + [scenario] %}{% endif %}
+                {% endfor %}
+                {{ ns.found }}
+
+          - repeat:
+              for_each: "{{ holding }}"
+              sequence:
+                - action: shell_command.musiccast_randomization_read
+                  data:
+                    scenario: "{{ repeat.item }}"
+                  response_variable: read_response
+
+                - variables:
+                    final_map: >
+                      {% set raw_map = (read_response.stdout | default('{}')) | from_json %}
+                      {% set ns = namespace(result={}) %}
+                      {% for k, v in raw_map.items() %}
+                        {% if k != key %}{% set ns.result = ns.result | combine({k: v}) %}{% endif %}
+                      {% endfor %}
+                      {{ ns.result }}
+
+                # Every remaining row is written back whatever its code, so other library
+                # keys keep their marks. randomization_persistor.py sorts the lines.
+                - variables:
+                    csv_lines: >
+                      {% set ns = namespace(lines=[]) %}
+                      {% for k in final_map.keys() %}
+                        {% set ns.lines = ns.lines + [k ~ ',' ~ final_map[k]] %}
+                      {% endfor %}
+                      {{ ns.lines | join('\n') }}
+
+                - action: shell_command.musiccast_randomization_write
+                  data:
+                    scenario: "{{ repeat.item }}"
+                    csv_content: "{{ csv_lines }}"
+
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.musiccast_randomization_locks
+
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.musiccast_library
+
+  musiccast_write_spotify_accounts:
+    alias: "MusicCast: Change a person's Spotify account"
+    description: >
+      Map a person to a Spotify account, change or remove the mapping, or make it the
+      default (the first mapping), then refresh the mapping sensor. A person without a
+      mapping uses the default account.
+    mode: queued
+    fields:
+      op:
+        description: "add, set, remove or set_default"
+        example: "add"
+      person:
+        description: "Person entity"
+        example: "person.alice"
+      account:
+        description: "Spotify account entity_id (add, set)"
+        example: "media_player.spotify_alice"
+    sequence:
+      - action: shell_command.musiccast_write_spotify_accounts
+        data:
+          op: "{{ op }}"
+          person: "{{ person | default('') }}"
+          account: "{{ account | default('') }}"
+        response_variable: write_result
+        continue_on_error: true
+
+      - if: "{{ write_result is not defined or write_result.returncode != 0 }}"
+        then:
+          - action: system_log.write
+            data:
+              level: error
+              logger: musiccast.library
+              message: >
+                MusicCast: Spotify account {{ op }} {{ person | default('') }} refused:
+                {{ write_result.stderr if write_result is defined else 'no response from spotify_accounts_persistor.py' }}
+          - stop: "Spotify account write refused"
+            error: true
+
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.musiccast_spotify_accounts
+
+  # Play any typed source key on a scenario's master: the active scenario's unless the
+  # caller names one (the mixer does, so a mix never depends on which scenario is lit).
+  # Taps, the mixer and recovery all play through here, so every key gets the same
+  # verification and failure notice.
+  #
+  # The key's type picks the play script, script.musiccast_play_<type>, so a new
+  # type needs only its own script. Type script contract:
+  #   fields:  key (the full key), master (entity_id)
+  #   returns: stop + response_variable with {sent: true, caption, name, input} once the
+  #            request is sent, leaving the playing check and one resend to this script
+  #            (preset); or a final result: {ok: true, caption: optional} once playback
+  #            is verified, or {ok: false, reason: "..."} when the key does not play.
+  musiccast_play_source:
+    alias: "MusicCast: Play a source"
+    description: >
+      Play a typed source key (preset:12, spotify:playlist:…) on a scenario's master,
+      the active scenario's by default.
+    mode: restart
+    fields:
+      key:
+        description: "Typed source key, <type>:<rest>"
+        example: "preset:12"
+      scenario:
+        description: "Scenario whose master plays the key; blank = the active scenario"
+        example: "morning"
+      presets:
+        description: >-
+          Optional: the master's favorites as just read from the device (preset_info list,
+          slot N at index N-1). Blank = the cached sensor.musiccast_media_player_presets.
+      timestamp:
+        description: >-
+          Write the source timestamp for stale-caption detection (default true). The mixer
+          passes false: it writes the timestamp itself, before applying volumes.
+        default: true
+      apply_shuffle:
+        description: >-
+          Apply input_boolean.musiccast_shuffle once playing (default true). Recovery passes
+          false: a replay continues the session rather than jumping to another track.
+        default: true
+    sequence:
+      - variables:
+          v_key: "{{ key | default('') | trim }}"
+          blank_states: ['', 'None', 'unknown', 'unavailable']
+          active_scenario: >-
+            {{ scenario if (scenario | default('') | trim) != ''
+               else states('input_text.musiccast_active_scenario') }}
+          # A caller that raised the guard owns its release (the mixer holds it for the
+          # whole mix); lowered here only when raised here.
+          guard_was_on: "{{ is_state('input_boolean.musiccast_scenario_updating', 'on') }}"
+          # A literal newline for the notification; a folded scalar turns line breaks into spaces.
+          newline: "\n"
+
+      - variables:
+          type: "{{ v_key.split(':')[0] if ':' in v_key else '' }}"
+          master: "{{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(active_scenario, {}).get('master', '') }}"
+          library_row: >
+            {{ (state_attr('sensor.musiccast_library', 'items') or [])
+               | selectattr('key', 'eq', v_key) | first | default({}) }}
+
+      - variables:
+          play_script: "script.musiccast_play_{{ type }}"
+          # Why the key cannot be tried at all; blank when it can.
+          refusal: >-
+            {% if type == '' %}not a typed key
+            {% elif master == '' %}no master for scenario "{{ active_scenario }}"
+            {% elif states(play_script) in ['unknown', 'unavailable'] %}no play script {{ play_script }}
+            {% endif %}
+
+      - if: "{{ refusal | trim != '' }}"
+        then:
+          - action: system_log.write
+            data:
+              level: warning
+              logger: musiccast.sources
+              message: "MusicCast: cannot play {{ v_key }}: {{ refusal | trim }}"
+          - action: persistent_notification.create
+            data:
+              notification_id: musiccast_play_source
+              title: Source not played
+              message: "{{ library_row.get('label') or v_key }}: {{ refusal | trim }}"
+          - variables:
+              outcome:
+                ok: false
+                refused: true
+          - stop: "Source cannot be played"
+            response_variable: outcome
+
+      # Same guard as the scenario mixer: the master echoes its new source for up to
+      # ~10 s, and with the guard down detect_stale_caption reads that as an external
+      # change. Released after the settle below.
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.musiccast_scenario_updating
+
+      # Lit before playing, so the dashboard shows at once what is being tried, and still
+      # shows it if it fails. A favorite's caption is its slot label on the master.
+      - variables:
+          fresh_presets: "{{ presets if presets is defined and presets is iterable and presets is not string else [] }}"
+      - variables:
+          pre_caption: >-
+            {% set n = (v_key.split(':', 1)[1] | int(0)) if type == 'preset' else -1 %}
+            {% if fresh_presets | length >= n > 0 %}
+              {% set slot_text = fresh_presets[n - 1].text | default('') %}
+            {% else %}
+              {% set slot_text = ((state_attr('sensor.musiccast_media_player_presets', 'presets') or {}).get(master, [])
+                   | selectattr('num', 'eq', n) | map(attribute='text') | first | default('')) %}
+            {% endif %}
+            {{ slot_text if type == 'preset' else (library_row.get('label') or v_key) }}
+      - action: script.musiccast_set_source
+        data:
+          # An empty favorite slot leaves the source blank rather than naming a slot that
+          # holds nothing.
+          source: "{{ '' if type == 'preset' and not (pre_caption | trim) else v_key }}"
+          caption: "{{ pre_caption }}"
+      # Record timestamp for stale caption detection
+      - if: "{{ timestamp | default(true) | bool }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.musiccast_active_source_timestamp
+            data:
+              value: "{{ as_timestamp(now()) | int }}"
+
+      # Spotify's shuffle is set before the request as well as once playing: Spotify draws
+      # the first track in the order it has when the request lands, so setting it only
+      # afterwards starts a playlist with shuffle off on a track from the old shuffled
+      # order. Server opens at the same track either way, and the player's shuffle reaches
+      # only the input it is on, so Server is set once playing.
+      - if: "{{ (apply_shuffle | default(true) | bool) and type == 'spotify' }}"
+        then:
+          - action: script.musiccast_resolve_spotify_account
+            data:
+              key: "{{ v_key }}"
+            response_variable: pre_owner
+          - action: media_player.shuffle_set
+            target:
+              entity_id: "{{ pre_owner.account }}"
+            data:
+              shuffle: "{{ is_state('input_boolean.musiccast_shuffle', 'on') }}"
+            continue_on_error: true
+
+      # With shuffle and skip on, a library playlist opens at its first track and then
+      # jumps to a random one. The group is muted from the request until the jump shows,
+      # so the first track is not heard. Players already muted are left out, so only what
+      # is muted here is unmuted.
+      - variables:
+          shuffle_muted: >-
+            {% if (apply_shuffle | default(true) | bool) and type in ['spotify', 'server']
+                  and is_state('input_boolean.musiccast_shuffle', 'on')
+                  and is_state('input_boolean.musiccast_shuffle_skip', 'on') %}
+              {{ ([master] + (state_attr(master, 'group_members') or []))
+                 | unique | select('has_value')
+                 | reject('is_state_attr', 'is_volume_muted', true) | list }}
+            {% else %}[]{% endif %}
+      - if: "{{ shuffle_muted | length > 0 }}"
+        then:
+          - action: media_player.volume_mute
+            target:
+              entity_id: "{{ shuffle_muted }}"
+            data:
+              is_volume_muted: true
+            continue_on_error: true
+
+      - variables:
+          play_started: "{{ as_timestamp(now()) }}"
+
+      - action: "{{ play_script }}"
+        data:
+          key: "{{ v_key }}"
+          master: "{{ master }}"
+          presets: "{{ fresh_presets }}"
+        response_variable: result
+        continue_on_error: true
+
+      # The group is built and the source has been requested, so the dashboard can draw
+      # the now-playing state rather than wait out verification and the settle. A no-op
+      # outside an activation.
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.musiccast_activation_in_progress
+
+      - variables:
+          first: "{{ result if result is defined and result is mapping else {} }}"
+      - variables:
+          sent: "{{ first.get('sent', false) }}"
+          # Only a type's own shortcut (an empty favorite slot) reports ok without a request
+          # to check; everything else is verified here.
+          verify: "{{ not first.get('ok', false) }}"
+          resend: {}
+
+      # The master must be `playing` once the activation settle has passed, counted from the
+      # request: a source that starts and stops again within it is not playing. A wait
+      # rather than a bare test, because the settle can be 0, which would read the state
+      # before the device had any chance to start; it returns the moment the master plays
+      # and only spends the player timeout when it does not. A request that already failed
+      # is not waited on.
+      #
+      # One more request before concluding anything, after any failure. A device sometimes
+      # takes the recall, selects the input and never starts: observed 2026-08-11 on a
+      # Spotify favorite that sat idle for 64 s after the first attempt and played 1.6 s
+      # after the second, with the same slot on the same player. So a stalled first attempt
+      # says nothing about the source, and a second one is nearly free.
+      - if: "{{ verify }}"
+        then:
+          - if: "{{ sent }}"
+            then:
+              - delay:
+                  seconds: >-
+                    {{ [states('input_number.musiccast_activation_settle') | float(0)
+                        - (as_timestamp(now()) - play_started), 0] | max | int }}
+              - wait_template: "{{ is_state(master, 'playing') }}"
+                timeout: "{{ states('input_number.musiccast_player_settle_timeout') | float(5) }}"
+                continue_on_timeout: true
+
+          - if: "{{ not sent or not is_state(master, 'playing') }}"
+            then:
+              - action: "{{ play_script }}"
+                data:
+                  key: "{{ v_key }}"
+                  master: "{{ master }}"
+                  presets: "{{ fresh_presets }}"
+                response_variable: second
+                continue_on_error: true
+              - variables:
+                  resend: "{{ second if second is defined and second is mapping else {'sent': false} }}"
+              - if: "{{ resend.get('sent', false) }}"
+                then:
+                  - wait_template: "{{ is_state(master, 'playing') }}"
+                    timeout: "{{ states('input_number.musiccast_player_settle_timeout') | float(5) }}"
+                    continue_on_timeout: true
+              # Worth a line even when it works: a dropped request is invisible once the
+              # retry covers it, and how often it happens is the thing worth knowing.
+              - if: "{{ resend.get('sent', false) and is_state(master, 'playing') }}"
+                then:
+                  - action: system_log.write
+                    data:
+                      message: >-
+                        MusicCast: {{ v_key }} "{{ pre_caption }}" on {{ master }} ignored the
+                        first request and started on the second. The source is fine; the device
+                        dropped the request.
+                      level: info
+                      logger: musiccast
+
+      # Two stalls in a row make the source a likelier cause than a dropped request, but
+      # neither is established. A request that failed reports its own reason. A master that
+      # is off or unavailable is a different fault: the device never came up, so nothing was
+      # played to begin with.
+      - variables:
+          result: >-
+            {%- set last = resend if resend else first -%}
+            {%- if not verify -%}
+              {{ first }}
+            {%- elif last.get('sent', false) and is_state(master, 'playing') -%}
+              {{ {'ok': true, 'caption': first.get('caption', '')} }}
+            {%- elif last.get('sent', false) -%}
+              {{ {'ok': false, 'stalled': true, 'reason': v_key ~ ' (' ~ (first.get('input') or type) ~ ') on '
+                  ~ (state_attr(master, 'friendly_name') or master) ~ ' did not start on two tries, the player reports '
+                  ~ states(master) ~ '.'} }}
+            {%- else -%}
+              {{ last }}
+            {%- endif -%}
+
+      - variables:
+          ok: "{{ result is defined and result is mapping and result.get('ok', false) }}"
+          reason: >-
+            {{ (result.get('reason') if result is defined and result is mapping else '')
+               or play_script ~ ' failed, see the log' }}
+
+      - if: "{{ ok }}"
+        then:
+          # A type may report a better caption once playing.
+          - if: "{{ result.get('caption') and result.get('caption') != pre_caption }}"
+            then:
+              - action: script.musiccast_set_source
+                data:
+                  source: "{{ v_key }}"
+                  caption: "{{ result.get('caption') }}"
+
+          # A library playlist gets its source's shuffle set from the toggle, and with skip
+          # on as well jumps to a random track: a playlist started with shuffle on still
+          # opens at its first track. Spotify's shuffle belongs to the account, so it is set
+          # there; the player's own shuffle is ignored on that input. A Spotify favorite
+          # does not name its account and its recall turns shuffle off, so the default
+          # account's shuffle is set after it; a Server favorite keeps its source's
+          # shuffle, so it only skips when that is on. Net Radio has no tracks.
+          - variables:
+              shuffle_on: "{{ is_state('input_boolean.musiccast_shuffle', 'on') }}"
+              skip_on: >-
+                {{ is_state('input_boolean.musiccast_shuffle', 'on')
+                   and is_state('input_boolean.musiccast_shuffle_skip', 'on') }}
+              apply_shuffle: "{{ apply_shuffle | default(true) | bool }}"
+          - if: "{{ apply_shuffle and type in ['spotify', 'server'] }}"
+            then:
+              - if: "{{ type == 'spotify' }}"
+                then:
+                  - action: script.musiccast_resolve_spotify_account
+                    data:
+                      key: "{{ v_key }}"
+                    response_variable: owner
+                  - action: media_player.shuffle_set
+                    target:
+                      entity_id: "{{ owner.account }}"
+                    data:
+                      shuffle: "{{ shuffle_on }}"
+                    continue_on_error: true
+                else:
+                  - action: media_player.shuffle_set
+                    target:
+                      entity_id: "{{ master }}"
+                    data:
+                      shuffle: "{{ shuffle_on }}"
+                    continue_on_error: true
+              # The master reports the new shuffle about a second later; a skip sent
+              # before that plays the second track.
+              - if: "{{ skip_on }}"
+                then:
+                  - wait_template: "{{ state_attr(master, 'shuffle') == true }}"
+                    timeout: 3
+                    continue_on_timeout: true
+                  - variables:
+                      first_title: "{{ state_attr(master, 'media_title') }}"
+                  - action: media_player.media_next_track
+                    target:
+                      entity_id: "{{ master }}"
+                    continue_on_error: true
+                  - if: "{{ shuffle_muted | length > 0 }}"
+                    then:
+                      - wait_template: "{{ state_attr(master, 'media_title') != first_title }}"
+                        timeout: 5
+                        continue_on_timeout: true
+                      - if: "{{ not wait.completed }}"
+                        then:
+                          - action: system_log.write
+                            data:
+                              level: info
+                              logger: musiccast
+                              message: >-
+                                MusicCast: shuffle skip on {{ master }} not confirmed within 5 s
+                                (title still "{{ first_title }}"), unmuted anyway.
+          - if: "{{ shuffle_muted | length > 0 }}"
+            then:
+              - action: media_player.volume_mute
+                target:
+                  entity_id: "{{ shuffle_muted }}"
+                data:
+                  is_volume_muted: false
+                continue_on_error: true
+          - if: "{{ apply_shuffle and shuffle_on and type == 'preset' and state_attr(master, 'source') == 'Spotify' }}"
+            then:
+              - action: script.musiccast_resolve_spotify_account
+                data:
+                  default: true
+                response_variable: default_resolved
+              - action: media_player.shuffle_set
+                target:
+                  entity_id: "{{ default_resolved.account }}"
+                data:
+                  shuffle: true
+                continue_on_error: true
+              - if: "{{ skip_on }}"
+                then:
+                  - wait_template: "{{ state_attr(master, 'shuffle') == true }}"
+                    timeout: 3
+                    continue_on_timeout: true
+                  - if: "{{ state_attr(master, 'shuffle') == true }}"
+                    then:
+                      - action: media_player.media_next_track
+                        target:
+                          entity_id: "{{ master }}"
+                        continue_on_error: true
+          - if: >-
+              {{ apply_shuffle and skip_on and type == 'preset'
+                 and state_attr(master, 'source') == 'Server'
+                 and state_attr(master, 'shuffle') == true }}
+            then:
+              - action: media_player.media_next_track
+                target:
+                  entity_id: "{{ master }}"
+                continue_on_error: true
+
+          # The master reports its new source/media_artist up to ~10 s after the play
+          # request, so the settle counts from the request: time the play script spent
+          # verifying is already part of it.
+          - delay:
+              seconds: >-
+                {{ [states('input_number.musiccast_activation_settle') | float(0)
+                    - (as_timestamp(now()) - play_started), 0] | max | int }}
+
+          # The device has settled, so its media_artist is now the truth about what is
+          # streaming. A Net Radio favorite stores a directory reference plus a label frozen
+          # when it was saved; if the broadcaster re-points the channel, the favorite plays a
+          # different station under the old name and no API reports it. Show what is
+          # playing rather than the label, and name both in the log so the drifted favorite
+          # can be replaced or excluded. No retry: the request was honoured, so playing it
+          # again would tune the same wrong station.
+          # Net Radio favorites only: any other input reports track metadata rather than a
+          # station, so there is nothing to compare, and a netradio library key plays the
+          # station found by its logo id under its played name, so it cannot drift.
+          # Case-insensitive: labels and stream metadata often differ only in
+          # capitalisation for the same station.
+          - variables:
+              shown_caption: "{{ states('input_text.musiccast_active_source_caption') }}"
+              playing_station: "{{ state_attr(master, 'media_artist') }}"
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ type == 'preset'
+                     and state_attr(master, 'source') == 'Net Radio'
+                     and playing_station not in ['', none, 'unknown', 'unavailable']
+                     and shown_caption not in blank_states
+                     and (playing_station | trim | lower) != (shown_caption | trim | lower) }}
+            then:
+              - action: system_log.write
+                data:
+                  message: >-
+                    MusicCast: preset "{{ shown_caption }}" on {{ master }} is playing
+                    "{{ playing_station }}" — showing the station that is actually streaming.
+                    The preset's stored station reference has drifted; re-save or replace it.
+                  level: warning
+                  logger: musiccast
+              # Surfaced because the music plays, so nothing looks wrong. Fixed
+              # notification_id per preset so a second drifted preset gets its own notice
+              # rather than replacing this one.
+              - action: persistent_notification.create
+                data:
+                  notification_id: "musiccast_preset_drifted_{{ states('input_text.musiccast_active_source') | replace('preset:', '') }}"
+                  title: "MusicCast: preset plays the wrong station"
+                  message: >-
+                    Preset **{{ states('input_text.musiccast_active_source') | replace('preset:', '') }}** on
+                    **{{ state_attr(master, 'friendly_name') or master }}** is saved as
+                    "{{ shown_caption }}" but is streaming **{{ playing_station }}**.
+                    The broadcaster re-pointed the channel; the favorite still plays, so
+                    nothing is broken — re-save or replace it when convenient.
+              # Same key: it still reproduces the station the device reports; only the
+              # stored label has drifted.
+              - action: script.musiccast_set_source
+                data:
+                  caption: "{{ playing_station }}"
+                  source: "{{ states('input_text.musiccast_active_source') }}"
+        else:
+          - if: "{{ shuffle_muted | length > 0 }}"
+            then:
+              - action: media_player.volume_mute
+                target:
+                  entity_id: "{{ shuffle_muted }}"
+                data:
+                  is_volume_muted: false
+                continue_on_error: true
+          - action: system_log.write
+            data:
+              level: warning
+              logger: musiccast.sources
+              message: >-
+                MusicCast: {{ v_key }} "{{ pre_caption }}" on {{ master }} did not play — {{ reason }}.
+                A single failure may be a dropped request rather than a bad source: try it from the
+                dashboard, and if it fails there too, check the source — a favorite can be re-saved from
+                a live source in the MusicCast app, which also reports whether it is unavailable. A
+                master that is `off` or `unavailable` is a different fault: the device never came up, so
+                nothing was played to begin with.
+
+          - action: persistent_notification.create
+            data:
+              # One per key, so a mixer redraw that fails too does not replace the first notice.
+              notification_id: "musiccast_preset_did_not_start_{{ v_key | slugify }}"
+              # A request that failed can leave the master playing what it had before.
+              title: >-
+                {{ 'MusicCast: source did not start' if is_state(master, 'playing')
+                   else 'MusicCast: scenario is silent' }}
+              # Phrased for every caller: the mixer also runs from a double-tap or the
+              # screensaver with force_randomize, where nothing was "activated" and the
+              # scenario may not even have been the active one.
+              # Layout: what happened, then the reason, then the hint, one paragraph each. A stall
+              # reason repeats the first line, so only the player's state is kept from it.
+              message: >-
+                {% set what = 'favorite' if type == 'preset' else 'source' %}
+                {% set dead_state = states(master) %}
+                **{{ pre_caption }}**{{ '' if pre_caption == v_key else ' (' ~ v_key ~ ')' }} on
+                **{{ state_attr(master, 'friendly_name') or master }}** did not start after two tries
+                {%- if dead_state == 'playing' -%}
+                .
+                {%- else %}, so
+                **{{ (state_attr('sensor.musiccast_scenarios_labels', 'scenarios') or {}).get(active_scenario, {}).get('name', active_scenario) }}**
+                is silent.
+                {%- if not result.get('stalled', false) %} The player reports **{{ dead_state }}**.{% endif %}
+                {%- endif %}
+                {{- newline ~ newline ~ 'Reason: ' ~ ('the player reports ' ~ dead_state if result.get('stalled', false) else reason) }}
+                {{- newline ~ newline }}
+                {%- if dead_state in ['off', 'unavailable'] -%}
+                That is the player never coming up rather than a bad {{ what }} — check it is
+                powered and on the network, then activate again.
+                {%- elif type == 'preset' -%}
+                Try the preset from the dashboard. If it plays there, this was more likely a
+                dropped request than a bad favorite. If it fails there too, check the preset
+                and consider re-saving it from a live source in the MusicCast app.
+                {%- else -%}
+                Try it from the dashboard. If it plays there, this was more likely a
+                dropped request than a bad source. If it fails there too, check the source.
+                {%- endif %}
+
+      - if: "{{ not guard_was_on }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.musiccast_scenario_updating
+
+      - variables:
+          outcome:
+            ok: "{{ ok }}"
+            refused: false
+      - stop: "{{ 'Played' if ok else 'Did not play' }}"
+        response_variable: outcome
+
+  # Type preset: a slot in the master's favorites. Sends the recall and returns sent; the
+  # dispatcher checks playback and recalls once more.
+  #
+  # play_media and the device's own recallPreset both report success even when the stored
+  # favorite is dead: the input is selected and playback stops, so the check has to be
+  # the master reaching `playing`.
+  musiccast_play_preset:
+    alias: "MusicCast: Play a favorite"
+    mode: parallel
+    fields:
+      key:
+        description: "preset:<slot>"
+        example: "preset:12"
+      master:
+        description: "Player whose favorites hold the slot"
+        example: "media_player.kitchen"
+      presets:
+        description: "Optional: the master's favorites just read from the device; blank = the cached sensor"
+    sequence:
+      - variables:
+          preset_num: "{{ key.split(':', 1)[1] | int(0) }}"
+          fresh_presets: "{{ presets if presets is defined and presets is iterable and presets is not string else [] }}"
+
+      # A fresh read (the mixer's) wins over the cache, which can trail a favorite saved in
+      # the MusicCast app until the next refresh. Unused slots read input "unknown".
+      - variables:
+          preset: >-
+            {%- if fresh_presets | length >= preset_num > 0 -%}
+              {%- set p = fresh_presets[preset_num - 1] -%}
+              {{ {'num': preset_num, 'text': p.text, 'input': p.input}
+                 if p.input != 'unknown' and p.text != '' else {} }}
+            {%- else -%}
+              {{ ((state_attr('sensor.musiccast_media_player_presets', 'presets') or {}).get(master, []))
+                 | selectattr('num', 'eq', preset_num) | first | default({}) }}
+            {%- endif -%}
+
+      - variables:
+          preset_name: "{{ preset.get('text') or 'Unknown' }}"
+          preset_input: "{{ preset.get('input') or 'unknown' }}"
+
+      # An empty slot is requested anyway and reported as played: the caption stays
+      # blank and nothing is verified or notified.
+      - if: "{{ not preset.get('num') }}"
+        then:
+          - action: media_player.play_media
+            target:
+              entity_id: "{{ master }}"
+            data:
+              media_content_id: "presets:{{ preset_num }}"
+              media_content_type: music
+          - variables:
+              result:
+                ok: true
+                caption: ""
+          - stop: "Empty slot"
+            response_variable: result
+
+      - action: media_player.play_media
+        target:
+          entity_id: "{{ master }}"
+        data:
+          media_content_id: "presets:{{ preset_num }}"
+          media_content_type: music
+
+      - variables:
+          result:
+            sent: true
+            caption: "{{ preset.get('text') or '' }}"
+            name: "{{ preset_name }}"
+            input: "{{ preset_input }}"
+      - stop: "Sent"
+        response_variable: result
+
+  # Returns the media_player of a Spotify account, or '' when none matches.
+  #   With a key: the account stored with that library entry (its owner).
+  #   Without:    the account mapped to the calling HA user's person
+  #               (sensor.musiccast_spotify_accounts), found through context.user_id.
+  #   With default: true, neither: the default account straight away.
+  # Either way, no account found falls back to the default account: the first mapping's
+  # (sensor.musiccast_spotify_accounts' default), else the first Spotify account HA lists.
+  # Automations have no user and get the default too.
+  musiccast_resolve_spotify_account:
+    alias: "MusicCast: Resolve the Spotify account"
+    mode: parallel
+    fields:
+      key:
+        description: "Library key whose owner plays it; absent = the calling user's account"
+        example: "spotify:playlist:37i9dQZF1E4zTGY8m01R6i"
+      default:
+        description: "true = the default account, ignoring key and user"
+        example: "true"
+    sequence:
+      - variables:
+          chosen: >-
+            {% if default | default(false) | bool %}
+            {% elif key | default('') != '' %}
+              {{ (state_attr('sensor.musiccast_library', 'items') or [])
+                 | selectattr('key', 'eq', key) | map(attribute='account') | first | default('') }}
+            {% else %}
+              {% set user = context.user_id if context is defined and context.user_id else '' %}
+              {% set person = states.person | selectattr('attributes.user_id', 'eq', user)
+                              | map(attribute='entity_id') | first | default('') if user else '' %}
+              {{ (state_attr('sensor.musiccast_spotify_accounts', 'accounts') or {}).get(person, '') }}
+            {% endif %}
+      - variables:
+          spotify_accounts: "{{ integration_entities('spotify') | select('match', 'media_player[.]') | list }}"
+          name: "{{ chosen if chosen != '' else state_attr('sensor.musiccast_spotify_accounts', 'default') or '' }}"
+      - variables:
+          result:
+            account: >-
+              {% if name != '' %}
+                {{ name if name in spotify_accounts else '' }}
+              {% else %}
+                {{ spotify_accounts | first | default('') }}
+              {% endif %}
+      - stop: "Resolved"
+        response_variable: result
+
+  # Spotify Connect plays on a device it lists, so the master is looked up in the
+  # account's source_list. A grouped master may be listed only as "<name> + N Rum" and a
+  # stereo pair only as "(Linked) <name>", so the match is the master's name alone, followed
+  # by " + ", or prefixed by "(Linked) ".
+  # Returns {device}, blank when the master is not listed.
+  musiccast_spotify_device:
+    alias: "MusicCast: Find a master's Spotify device"
+    mode: parallel
+    fields:
+      account:
+        description: "Spotify account entity"
+        example: "media_player.spotify_account"
+      master:
+        description: "Player to look up"
+        example: "media_player.kitchen"
+    sequence:
+      - variables:
+          master_name: "{{ state_attr(master, 'friendly_name') or '' }}"
+
+      - variables:
+          device: >-
+            {% set ns = namespace(device = '') %}
+            {% for s in state_attr(account, 'source_list') or [] %}
+              {% if ns.device == '' and master_name != '' and (s == master_name or s.startswith(master_name ~ ' + ') or s == '(Linked) ' ~ master_name) %}{% set ns.device = s %}{% endif %}
+            {% endfor %}
+            {{ ns.device }}
+
+      - variables:
+          result:
+            device: "{{ device }}"
+      - stop: "Found"
+        response_variable: result
+
+  # Type spotify: spotify:<kind>:<id>, kind playlist, album, artist or track, played
+  # through the entry's owner account (musiccast_resolve_spotify_account with the key), on the master's
+  # device from musiccast_spotify_device.
+  #
+  # A master not listed is a failed request. Otherwise the request is sent and the
+  # dispatcher checks playback.
+  musiccast_play_spotify:
+    alias: "MusicCast: Play a Spotify source"
+    mode: parallel
+    fields:
+      key:
+        description: "spotify:<kind>:<id>"
+        example: "spotify:playlist:37i9dQZF1E4zTGY8m01R6i"
+      master:
+        description: "Player to play on"
+        example: "media_player.kitchen"
+    sequence:
+      - action: script.musiccast_resolve_spotify_account
+        data:
+          key: "{{ key }}"
+        response_variable: resolved
+      - variables:
+          account: "{{ resolved.account }}"
+          kind: "{{ key.split(':')[1] if key.split(':') | length == 3 else '' }}"
+          master_name: "{{ state_attr(master, 'friendly_name') or '' }}"
+
+      - if: "{{ kind not in ['playlist', 'album', 'artist', 'track'] }}"
+        then:
+          - variables:
+              result:
+                ok: false
+                reason: "not a Spotify URI of a playlist, album, artist or track"
+          - stop: "Unsupported key"
+            response_variable: result
+
+      - if: "{{ account == '' or states(account) in ['unavailable', 'unknown'] }}"
+        then:
+          - variables:
+              result:
+                ok: false
+                reason: "Spotify account {{ account or '(none set)' }} is unavailable"
+          - stop: "No account"
+            response_variable: result
+
+      - action: script.musiccast_spotify_device
+        data:
+          account: "{{ account }}"
+          master: "{{ master }}"
+        response_variable: found
+      - variables:
+          device: "{{ found.device }}"
+
+      - if: "{{ device == '' }}"
+        then:
+          - variables:
+              result:
+                ok: false
+                reason: "{{ master_name }} is not among Spotify's devices"
+          - stop: "Master not listed"
+            response_variable: result
+
+      - action: media_player.select_source
+        target:
+          entity_id: "{{ account }}"
+        data:
+          source: "{{ device }}"
+
+      - action: media_player.play_media
+        target:
+          entity_id: "{{ account }}"
+        data:
+          media_content_id: "{{ key }}"
+          media_content_type: "{{ kind }}"
+        # No continue_on_error: Spotify rejects an unplayable URI here at once (403
+        # "Restriction violated"), and the error stops the script; the dispatcher treats
+        # it like any failed request.
+
+      - variables:
+          result:
+            sent: true
+      - stop: "Sent"
+        response_variable: result
+
+  # Type server: server:<server>/<menu name>/…/<playlist>, the names as the master's Server
+  # menu shows them, e.g. server:NAS (minidlnad)/Music/Playlists/x. Played by the
+  # master itself (its Server input), so the playlist is the device's own queue. The menu
+  # walk and play are in play_server.py; returns sent (with the list name as caption for a key
+  # outside the library), and the dispatcher checks playback. A
+  # name containing "/" cannot be addressed.
+  musiccast_play_server:
+    alias: "MusicCast: Play a Server source"
+    mode: parallel
+    fields:
+      key:
+        description: "server:<server>/<path>"
+        example: "server:NAS (minidlnad)/Music/Playlists/x"
+      master:
+        description: "Player to play on"
+        example: "media_player.kitchen"
+    sequence:
+      - action: shell_command.musiccast_play_server
+        data:
+          ip: "{{ (state_attr('sensor.musiccast_player_ips', 'by_entity') or {}).get(master.split('.')[1], 'unknown') }}"
+          path: "{{ key.split(':', 1)[1] }}"
+        response_variable: play_response
+
+      - variables:
+          result: >-
+            {% set out = play_response.get('stdout', '') | trim if play_response is mapping else '' %}
+            {% set r = out | from_json if out.startswith('{') else
+               {'ok': false, 'reason': 'play_server.py gave no answer'} %}
+            {% set in_library = (state_attr('sensor.musiccast_library', 'items') or [])
+                                | selectattr('key', 'eq', key) | list | length > 0 %}
+            {# A key outside the library has no label; its list name serves as the caption. #}
+            {{ dict(r, caption=key.split('/') | last) if r.get('sent') and not in_library else r }}
+      - stop: "{{ 'Sent' if result.get('sent') else 'Not sent' }}"
+        response_variable: result
+
+  # Type netradio: netradio:<logo id>:<played name>, e.g.
+  # netradio:795542:Radio 105 (Ħamrun/English). The logo id is the station's Airable
+  # thumbnail id, the name as playback reports it. Played by the master itself (its Net
+  # Radio input): play_netradio.py searches the name and plays the result with that logo;
+  # returns sent (with the name minus its " (<city>/<language>)" suffix as caption for a
+  # key outside the library), and the dispatcher checks playback.
+  musiccast_play_netradio:
+    alias: "MusicCast: Play a Net Radio source"
+    mode: parallel
+    fields:
+      key:
+        description: "netradio:<logo id>:<played name>"
+        example: "netradio:795542:Radio 105 (Ħamrun/English)"
+      master:
+        description: "Player to play on"
+        example: "media_player.kitchen"
+    sequence:
+      - variables:
+          parts: "{{ key.split(':', 2) }}"
+          name: "{{ parts[2] if parts | length == 3 else '' }}"
+      - action: shell_command.musiccast_netradio_play
+        data:
+          ip: "{{ (state_attr('sensor.musiccast_player_ips', 'by_entity') or {}).get(master.split('.')[1], 'unknown') }}"
+          logo_id: "{{ parts[1] if parts | length == 3 else '' }}"
+          name: "{{ name }}"
+        response_variable: play_response
+
+      - variables:
+          result: >-
+            {% set out = play_response.get('stdout', '') | trim if play_response is mapping else '' %}
+            {% set r = out | from_json if out.startswith('{') else
+               {'ok': false, 'reason': 'play_netradio.py gave no answer'} %}
+            {% set in_library = (state_attr('sensor.musiccast_library', 'items') or [])
+                                | selectattr('key', 'eq', key) | list | length > 0 %}
+            {# A key outside the library has no label; its station name serves as the caption. #}
+            {{ dict(r, caption=name | regex_replace(' \\([^()]*/[^()]*\\)$', '')) if r.get('sent') and not in_library else r }}
+      - stop: "{{ 'Sent' if result.get('sent') else 'Not sent' }}"
+        response_variable: result
+
+# ================================================================
+# HELPER: Server browse root
+# ================================================================
+# Server menu folder the Server heading's tap opens the Media page at, "<server>/<menu
+# names>"; blank = the Server input's top.
+input_text:
+  musiccast_server_browse_root:
+    name: "MusicCast Server Browse Root"
+    max: 255
+    icon: mdi:folder-home
+
+# ================================================================
+# HELPER: Shuffle playlists
+# ================================================================
+# Shuffle on: a playlist starts with its source's shuffle on. Off: with shuffle off, at
+# its first track. Skip, only with shuffle on: skip to a random track once playing, since
+# a shuffled playlist still opens at its first track.
+input_boolean:
+  musiccast_shuffle:
+    name: "MusicCast Shuffle Playlists"
+    icon: mdi:shuffle-variant
+  musiccast_shuffle_skip:
+    name: "MusicCast Start at a Random Track"
+    icon: mdi:skip-next
+
+# ================================================================
+# SENSOR: Source library
+# ================================================================
+command_line:
+  - sensor:
+      name: "MusicCast Library"
+      unique_id: musiccast_library
+      command: 'python3 -B /config/packages/musiccast/library_persistor.py read'
+      json_attributes:
+        - items
+      value_template: "{{ value_json['items'] | length }}"
+      # As close to "never" as command_line allows: library.csv changes only through
+      # script.musiccast_library_write, which refreshes this sensor. media_players.yaml
+      # explains the value; YAML anchors do not cross files, so it is written out.
+      scan_interval: 86400
+      # items: [{key, label, account, randomize}, ...] in the order added
+      # Value: number of library sources
+
+  # ================================================================
+  # SENSOR: Spotify account per person
+  # ================================================================
+  - sensor:
+      name: "MusicCast Spotify Accounts"
+      unique_id: musiccast_spotify_accounts
+      command: 'python3 -B /config/packages/musiccast/spotify_accounts_persistor.py read'
+      json_attributes:
+        - accounts
+        - default
+        - default_person
+      value_template: "{{ value_json['accounts'] | length }}"
+      # Changes only through script.musiccast_write_spotify_accounts, which refreshes
+      # this sensor; see the library sensor above for the value.
+      scan_interval: 86400
+      # accounts: {person entity_id: account entity_id}
+      # default: the first mapping's account (the default account); blank = no mapping
+      # default_person: the first mapping's person
+      # Value: number of mapped persons

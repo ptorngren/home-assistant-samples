@@ -14,39 +14,39 @@
 # File-based persistence for per-scenario volumes (read/write via helper script)
 shell_command:
   # Write volumes: Calls helper script with 'write' argument
-  musiccast_volumes_write: 'bash /config/packages/musiccast/scenario_persistor.sh write "{{ scenario }}" "{{ csv_content }}"'
+  musiccast_volumes_write: 'python3 -B /config/packages/musiccast/scenario_persistor.py write "{{ scenario }}" "{{ csv_content }}"'
 
   # Read volumes: Calls helper script with 'read' argument
   # Returns JSON dict {player: volume, ...}
-  musiccast_volumes_read: 'bash /config/packages/musiccast/scenario_persistor.sh read "{{ scenario }}"'
+  musiccast_volumes_read: 'python3 -B /config/packages/musiccast/scenario_persistor.py read "{{ scenario }}"'
 
   # Read group: Returns ordered JSON array of player entity IDs [master, member1, member2, ...]
   # First element is master (always first line in CSV), rest are members
-  musiccast_group_read: 'bash /config/packages/musiccast/scenario_persistor.sh players "{{ scenario }}"'
+  musiccast_group_read: 'python3 -B /config/packages/musiccast/scenario_persistor.py players "{{ scenario }}"'
 
   # Scenario lifecycle: create/delete/rename entries in scenarios.json + CSV files
   # create: derives scenario_id from name (strip diacritics, lowercase, spaces and
   # hyphens to underscores, keep only a-z0-9_, trim leading/trailing underscores)
   # name and icon are free text; master is an entity id.
-  musiccast_scenario_create: 'bash /config/packages/musiccast/scenario_persistor.sh create "{{ name | base64_encode }}" "{{ icon | base64_encode }}" "{{ master }}"'
-  musiccast_scenario_delete: 'bash /config/packages/musiccast/scenario_persistor.sh delete "{{ scenario }}"'
-  musiccast_scenario_rename: 'bash /config/packages/musiccast/scenario_persistor.sh rename "{{ scenario }}" "{{ new_name | base64_encode }}"'
-  musiccast_scenario_set_icon: 'bash /config/packages/musiccast/scenario_persistor.sh set_icon "{{ scenario }}" "{{ icon | base64_encode }}"'
-  musiccast_scenario_set_master: 'bash /config/packages/musiccast/scenario_persistor.sh set_master "{{ scenario }}" "{{ master }}"'
+  musiccast_scenario_create: 'python3 -B /config/packages/musiccast/scenario_persistor.py create "{{ name | base64_encode }}" "{{ icon | base64_encode }}" "{{ master }}"'
+  musiccast_scenario_delete: 'python3 -B /config/packages/musiccast/scenario_persistor.py delete "{{ scenario }}"'
+  musiccast_scenario_rename: 'python3 -B /config/packages/musiccast/scenario_persistor.py rename "{{ scenario }}" "{{ new_name | base64_encode }}"'
+  musiccast_scenario_set_icon: 'python3 -B /config/packages/musiccast/scenario_persistor.py set_icon "{{ scenario }}" "{{ icon | base64_encode }}"'
+  musiccast_scenario_set_master: 'python3 -B /config/packages/musiccast/scenario_persistor.py set_master "{{ scenario }}" "{{ master }}"'
   # direction: earlier | later — one step in tile order, wrapping at either end
-  musiccast_scenario_move: 'bash /config/packages/musiccast/scenario_persistor.sh move "{{ scenario }}" "{{ direction }}"'
+  musiccast_scenario_move: 'python3 -B /config/packages/musiccast/scenario_persistor.py move "{{ scenario }}" "{{ direction }}"'
 
 # ================================================================
 # COMMAND LINE SENSORS — scenario definitions
 # ================================================================
-# Read the files scenario_persistor.sh writes; musiccast_refresh_scenario_sensors
+# Read the files scenario_persistor.py writes; musiccast_refresh_scenario_sensors
 # refreshes both after every admin operation.
 
 command_line:
   - sensor:
       name: "MusicCast Scenarios"
       unique_id: musiccast_scenarios
-      command: 'python3 /config/packages/musiccast/scenarios_reader.py'
+      command: 'python3 -B /config/packages/musiccast/scenarios_reader.py'
       json_attributes:
         - scenarios
       value_template: "{{ value_json.scenarios | length }}"
@@ -57,7 +57,7 @@ command_line:
   - sensor:
       name: "MusicCast Scenarios Labels"
       unique_id: musiccast_scenarios_labels
-      command: 'python3 /config/packages/musiccast/scenarios_labels_reader.py'
+      command: 'python3 -B /config/packages/musiccast/scenarios_labels_reader.py'
       json_attributes:
         - scenarios
         - order
@@ -81,17 +81,13 @@ input_text:
   musiccast_active_source_caption:
     name: "MusicCast Active Source Caption"
     max: 100
-  musiccast_active_source_uri:
-    name: "MusicCast Active Source URI"
-    max: 200
-  # Device preset slot behind the caption above, written wherever the caption is.
-  # The URI is a display string the device cannot be asked to play; `presets:N` is
-  # what media_player.play_media accepts, so this is the only stored value that can
+  # Typed key of the source behind the caption above, written wherever the caption is:
+  # `preset:N` for a device favorite in slot N. This is the only stored value that can
   # reproduce what is playing. Blank whenever the caption is blank, or whenever the
-  # device is playing something no preset of ours selected.
-  musiccast_active_source_preset:
-    name: "MusicCast Active Source Preset"
-    max: 4
+  # device is playing something no source of ours selected.
+  musiccast_active_source:
+    name: "MusicCast Active Source"
+    max: 255
   # Records when the source was last written; stale-caption detection measures age
   # against it. initial: blanks it on restart, because a timestamp from before a restart
   # measures an interval nothing was watching.
@@ -114,38 +110,14 @@ input_text:
   musiccast_activation_target:
     name: "MusicCast Activation Target"
     max: 20
-  # Last non-blank playing-favorite caption/uri, kept so the favorite indicator can
-  # be restored when a dropped scenario is re-activated by tapping it.
+  # Last non-blank playing caption and its source key, kept so the favorite indicator
+  # can be restored when a dropped scenario is re-activated by tapping it.
   musiccast_last_caption:
     name: "MusicCast Last Caption"
     max: 100
-  musiccast_last_uri:
-    name: "MusicCast Last URI"
-    max: 200
-  musiccast_last_preset:
-    name: "MusicCast Last Preset"
-    max: 4
-  # Scenario editor helpers (used by browser_mod popup flow)
-  # These hold popup form state. initial: clears them on restart, so a fresh popup opens
-  # empty instead of showing a half-typed name, and the icon opens at a default.
-  musiccast_scenario_editor_name:
-    name: "MusicCast Scenario Editor — Name"
-    max: 100
-    initial: ""
-  musiccast_scenario_editor_icon:
-    name: "MusicCast Scenario Editor — Icon"
-    max: 50
-    initial: "mdi:music"
-  musiccast_scenario_editor_id:
-    name: "MusicCast Scenario Editor — ID"
-    max: 50
-    initial: ""
-
-input_select:
-  musiccast_scenario_editor_master:
-    name: "MusicCast Scenario Editor — Master Player"
-    options:
-      - ---
+  musiccast_last_source:
+    name: "MusicCast Last Source"
+    max: 255
 
 input_number:
   # Scratch value handed from the volume-sync detect automation to the execute one,
@@ -328,36 +300,6 @@ template:
   # - Lenient matching: accepts all players idle OR all same content
   # - Sets active_scenario, source_caption, source_uri on match
 automation:
-  - id: musiccast_sync_scenario_editor_master
-    alias: "MusicCast: Sync scenario editor master options"
-    mode: restart
-    triggers:
-      - trigger: homeassistant
-        event: start
-      - trigger: state
-        entity_id: group.musiccast_players
-        attribute: entity_id
-    actions:
-      - action: input_select.set_options
-        target:
-          entity_id: input_select.musiccast_scenario_editor_master
-        data:
-          options: >
-            {{ ['---'] + (expand('group.musiccast_players')
-               | map(attribute='attributes.friendly_name')
-               | list) }}
-      - action: input_select.select_option
-        target:
-          entity_id: input_select.musiccast_scenario_editor_master
-        data:
-          # Falls back to the '---' sentinel, which set_options above always includes.
-          # Before the first network scan the group holds no player that exists, so this
-          # list is empty and selecting from it would raise — the option would render
-          # blank, and a blank is not among the options.
-          option: >
-            {% set valid = expand('group.musiccast_players') | map(attribute='attributes.friendly_name') | list %}
-            {{ valid[0] if valid else '---' }}
-
   # Track the active scenario: snapshot the scenario name so a dropped scenario stays restorable,
   # and reset the per-player rejoin counts at each new session.
   - id: musiccast_record_scenario
@@ -409,45 +351,34 @@ automation:
                   value: ""
               - action: input_text.set_value
                 target:
-                  entity_id: input_text.musiccast_last_uri
-                data:
-                  value: ""
-              - action: input_text.set_value
-                target:
-                  entity_id: input_text.musiccast_last_preset
+                  entity_id: input_text.musiccast_last_source
                 data:
                   value: ""
         # No default: a scenario cleared while players are still on (e.g. a failed
         # rejoin) keeps musiccast_last_scenario so tap-to-restore still works.
 
-  # Snapshot the playing favorite (caption + uri) whenever it is set to a real value.
-  # musiccast_active_source_caption/_uri are set by the mixer only and are blanked when
-  # a scenario clears or the source is changed in the MC app; keeping the last non-blank
-  # pair lets tap-to-restore relight the favorite it had. A blank value never overwrites
-  # the snapshot (see condition); the all-off branch above clears it on genuine shutdown.
+  # Snapshot the playing caption and its source key whenever the caption is set to a
+  # real value. Both are blanked when a scenario clears or the source is changed in the
+  # MC app; keeping the last real pair lets tap-to-restore relight the favorite it had.
+  # A blank caption never overwrites the snapshot (see condition); the all-off branch
+  # above clears it on genuine shutdown.
   - id: musiccast_record_source
     alias: "MusicCast: Record source"
     mode: restart
     variables:
       blank_states: ['', 'None', 'unknown', 'unavailable']
     triggers:
+      # Caption only: musiccast_set_source writes it last, so the key beside it is
+      # already the one that belongs to it.
       - trigger: state
-        entity_id:
-          - input_text.musiccast_active_source_caption
-          - input_text.musiccast_active_source_uri
+        entity_id: input_text.musiccast_active_source_caption
     conditions:
-      # Both must be real, and the URI is the load-bearing half of that test.
-      # musiccast_set_source writes preset, then uri, then caption, and this fires on
-      # the uri write too — so when a source is being *cleared*, the uri is already
-      # blank while the caption still holds the outgoing value. Testing the caption
-      # alone lets that pass and snapshots a blank uri and slot beside a live caption,
-      # leaving a snapshot that names something it can no longer replay. Requiring the
-      # uri also keeps "#error - see log#" out of the snapshot: it is written with no
-      # input type, so it never has one.
+      # The key may be blank — a station picked in the MC app has a caption but no key —
+      # and is snapshotted as blank. The error caption is a marker, not a source.
       - condition: template
         value_template: >-
-          {{ states('input_text.musiccast_active_source_caption') not in blank_states
-             and states('input_text.musiccast_active_source_uri') not in blank_states }}
+          {% set cap = states('input_text.musiccast_active_source_caption') %}
+          {{ cap not in blank_states and not cap.startswith('#error') }}
     actions:
       - action: input_text.set_value
         target:
@@ -456,14 +387,9 @@ automation:
           value: "{{ states('input_text.musiccast_active_source_caption') }}"
       - action: input_text.set_value
         target:
-          entity_id: input_text.musiccast_last_uri
+          entity_id: input_text.musiccast_last_source
         data:
-          value: "{{ states('input_text.musiccast_active_source_uri') }}"
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_last_preset
-        data:
-          value: "{{ states('input_text.musiccast_active_source_preset') }}"
+          value: "{{ states('input_text.musiccast_active_source') }}"
 
   - id: musiccast_detect_manual_scenario
     alias: "MusicCast: Detect manual scenario"
@@ -684,6 +610,14 @@ automation:
       - trigger: state
         entity_id: !include data/media_players.include
         attribute: media_artist
+      # A change while the guard is up is skipped by the condition below and never
+      # reported again, so the master is compared with the recorded source once the
+      # guard has been down for a moment.
+      - trigger: state
+        entity_id: input_boolean.musiccast_scenario_updating
+        to: 'off'
+        for: 5
+        id: guard_down
     conditions:
       # Protection: Don't run while scenario activation is in progress
       - condition: state
@@ -702,11 +636,45 @@ automation:
           last_ts: "{{ states('input_text.musiccast_active_source_timestamp') | int(0) }}"
           now_ts: "{{ as_timestamp(now()) | int }}"
           age_seconds: "{{ now_ts - last_ts }}"
-          # Extract source and channel info from state changes
-          from_source: "{{ trigger.from_state.attributes.get('source', '') if trigger.from_state else '' }}"
-          to_source: "{{ trigger.to_state.attributes.get('source', '') if trigger.to_state else '' }}"
-          from_artist: "{{ trigger.from_state.attributes.get('media_artist', '') if trigger.from_state else '' }}"
-          to_artist: "{{ trigger.to_state.attributes.get('media_artist', '') if trigger.to_state else '' }}"
+          guard_path: "{{ trigger.id == 'guard_down' }}"
+          player: "{{ active_master if guard_path else trigger.entity_id }}"
+          # The input the recorded source key plays on, for the guard_down path. A
+          # favorite can be on any input, so its slot is looked up on the master.
+          # Blank = cannot tell, and the guard_down path stands down.
+          expected_source: >-
+            {%- set key = states('input_text.musiccast_active_source') -%}
+            {%- if key.startswith('spotify:') -%}Spotify
+            {%- elif key.startswith('server:') -%}Server
+            {%- elif key.startswith('netradio:') -%}Net Radio
+            {%- elif key.startswith('preset:') -%}
+              {%- set n = key[7:] | int(0) -%}
+              {{ ((state_attr('sensor.musiccast_media_player_presets', 'presets') or {}).get(active_master, [])
+                  | selectattr('num', 'eq', n) | map(attribute='input') | first | default(''))
+                 | replace('_', ' ') }}
+            {%- endif -%}
+          # Extract source and channel info from state changes; on the guard_down path
+          # the master's current state stands in for the change, and the expected input
+          # for where it came from.
+          from_source: >-
+            {%- if guard_path -%}{{ expected_source }}
+            {%- else -%}{{ trigger.from_state.attributes.get('source', '') if trigger.from_state else '' }}{%- endif -%}
+          to_source: >-
+            {%- if guard_path -%}{{ state_attr(active_master, 'source') or '' }}
+            {%- else -%}{{ trigger.to_state.attributes.get('source', '') if trigger.to_state else '' }}{%- endif -%}
+          to_artist: >-
+            {%- if guard_path -%}{{ state_attr(active_master, 'media_artist') or '' }}
+            {%- else -%}{{ trigger.to_state.attributes.get('media_artist', '') if trigger.to_state else '' }}{%- endif -%}
+          from_artist: >-
+            {%- if guard_path -%}{{ to_artist }}
+            {%- else -%}{{ trigger.from_state.attributes.get('media_artist', '') if trigger.from_state else '' }}{%- endif -%}
+
+      # The guard_down path needs a known expected input and a master that is on:
+      # an off or unreachable master reports no input to compare.
+      - condition: template
+        value_template: >-
+          {{ not guard_path
+             or (expected_source != ''
+                 and states(active_master) not in ['off', 'unavailable', 'unknown']) }}
 
       # Only act on the active master, and only once our own last write to the source is
       # more than 5 s old — otherwise the master's late source/media_artist update from an
@@ -719,12 +687,14 @@ automation:
       # Deliberately not configurable: at 0 it would silently stop distinguishing our own
       # writes from external ones, which is the read-before-settle race in a new disguise.
       - condition: template
-        value_template: "{{ trigger.entity_id == active_master and age_seconds > 5 }}"
+        value_template: "{{ player == active_master and age_seconds > 5 }}"
 
-      # Only proceed if source changed OR (Net Radio AND channel changed)
+      # Only proceed if source changed OR (Net Radio AND channel changed). Compared
+      # without case, since a favorite's input name is spelled differently from the
+      # player's source name.
       - condition: template
         value_template: >
-          {{ (from_source != to_source)
+          {{ (from_source | lower != to_source | lower)
              or (to_source == 'Net Radio' and from_artist != to_artist) }}
 
       # Metadata going blank while the input is unchanged is playback stopping, not
@@ -748,19 +718,18 @@ automation:
       - action: system_log.write
         data:
           message: >
-            MusicCast: MC app changed content on {{ trigger.entity_id }}.
-            Source: {{ from_source }} → {{ to_source }}
+            MusicCast: MC app changed content on {{ player }}.
+            Source: {{ '(expected ' ~ from_source ~ ')' if guard_path else from_source }} → {{ to_source }}
             {% if from_source == to_source %}Channel: {{ from_artist }} → {{ to_artist }}{% endif %}
             {{ 'Caption now shows "' ~ corrected ~ '".' if corrected else 'Clearing caption — the new source cannot be identified.' }}
           level: info
           logger: musiccast
 
       # The station now playing was selected outside HA, so no preset of ours
-      # reproduces it: the slot is left blank, which is this script's default.
+      # reproduces it: the source key is left blank, which is this script's default.
       - action: script.musiccast_set_source
         data:
           caption: "{{ corrected }}"
-          input_type: "{{ 'net_radio' if corrected else '' }}"
 
 
   # MusicCast Group Volume Sync
@@ -803,6 +772,11 @@ automation:
       # Anti-feedback: Only trigger on user/external changes (not from this automation)
       - condition: template
         value_template: "{{ trigger.to_state.context.parent_id == none }}"
+      # An off player carries no volume_level; a power change is not a volume change
+      - condition: template
+        value_template: >
+          {{ 'volume_level' in trigger.from_state.attributes
+             and 'volume_level' in trigger.to_state.attributes }}
       # Anti-feedback: Ignore tiny rounding noise (must be real change > 0.001)
       - condition: template
         value_template: >
@@ -989,59 +963,39 @@ script:
   # PLAYING-SOURCE STATE — THE ONLY WRITERS
   # ================================================================
 
-  # The single writer for the three helpers that describe what a scenario is
-  # playing: the caption shown on the scenario button, the URI the dashboard uses
-  # for source detection, and the device preset slot behind them. Every site that
-  # changes what is playing calls this, so the three cannot drift apart and the
-  # rules below are stated once instead of at a dozen call sites.
+  # The single writer for the two helpers that describe what a scenario is playing:
+  # the caption shown on the scenario button and the typed source key behind it.
+  # Every site that changes what is playing calls this, so the two cannot drift apart
+  # and the rules below are stated once instead of at a dozen call sites.
   #
-  # ORDER MATTERS. The preset slot is written before the caption and the URI,
-  # because musiccast_record_source triggers on those two and snapshots all three
-  # into the musiccast_last_* set — a slot written afterwards is never captured.
+  # ORDER MATTERS. The key is written before the caption, because
+  # musiccast_record_source triggers on the caption and snapshots both into the
+  # musiccast_last_* set — a key written afterwards is never captured.
   #
-  # The URI is a display string, always `<input_type>://<caption>`. Pass `uri` only
-  # to reinstate one that was built earlier, as tap-to-restore does when it replays
-  # the snapshot rather than rebuilding it.
-  #
-  # Called with no arguments, this blanks all three.
+  # Called with no arguments, this blanks both.
   musiccast_set_source:
     alias: "MusicCast: Set playing source"
     mode: queued
     max: 10
     fields:
       caption:
-        description: "Station or preset name for the scenario button; blank clears all three"
+        description: "Station or preset name for the scenario button; blank clears both"
         default: ""
-      input_type:
-        description: "Device input the caption came from (net_radio, spotify, server, …)"
-        default: ""
-      preset:
-        description: "Device preset slot that reproduces the caption; blank when none does"
-        default: ""
-      uri:
-        description: "Prebuilt URI; derived from input_type and caption when blank"
+      source:
+        description: "Typed key that reproduces the caption (`preset:N`); blank when none does"
         default: ""
     sequence:
       # Normalised first so a caller that omits a field behaves the same as one
       # passing a blank, whichever way the script was invoked.
       - variables:
           v_caption: "{{ caption | default('', true) }}"
-          v_input: "{{ input_type | default('', true) }}"
-          v_preset: "{{ preset | default('', true) }}"
-          v_uri: "{{ uri | default('', true) }}"
-      - variables:
-          resolved_uri: "{{ v_uri if v_uri else (v_input ~ '://' ~ v_caption if v_caption and v_input else '') }}"
+          v_source: "{{ source | default('', true) }}"
 
       - action: input_text.set_value
         target:
-          entity_id: input_text.musiccast_active_source_preset
+          entity_id: input_text.musiccast_active_source
         data:
-          value: "{{ v_preset }}"
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_active_source_uri
-        data:
-          value: "{{ resolved_uri }}"
+          value: "{{ v_source }}"
       - action: input_text.set_value
         target:
           entity_id: input_text.musiccast_active_source_caption
@@ -1067,10 +1021,10 @@ script:
     fields:
       players:
         description: "Members to unlink and power off — the live group, not the saved scenario"
-        example: "['media_player.hall', 'media_player.kok_lilla']"
+        example: "['media_player.hallway', 'media_player.bedroom']"
       master:
         description: "Master as a list, empty when it is unreachable, so the call is a no-op rather than an error"
-        example: "['media_player.kok']"
+        example: "['media_player.kitchen']"
     sequence:
       # A `fields:` default only fills the UI service-call form; it is absent from scope
       # when a script calls this one. Both default to empty: tearing down nothing is a
@@ -1125,75 +1079,8 @@ script:
       - action: script.musiccast_set_source
 
   # ================================================================
-  # SCENARIO EDITOR — CONTROLLER + ROUTER
+  # SCENARIO EDITOR — SAVE (the popup form lives on the dashboard)
   # ================================================================
-
-  musiccast_scenario_editor_open:
-    alias: "MusicCast Admin: Open scenario editor popup"
-    mode: restart
-    fields:
-      browser_id:
-        description: "ID of the calling browser (targets popup to that browser only)"
-        default: ""
-      scenario_id:
-        description: "Scenario ID — empty for create, set for edit"
-        default: ""
-      current_name:
-        description: "Current scenario name (pre-fills name field)"
-        default: ""
-      current_icon:
-        description: "Current scenario icon (pre-fills icon field)"
-        default: "mdi:music"
-      current_master:
-        description: "Current master friendly name (pre-selects master dropdown)"
-        default: ""
-    sequence:
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_scenario_editor_id
-        data:
-          value: "{{ scenario_id }}"
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_scenario_editor_name
-        data:
-          value: "{{ current_name }}"
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_scenario_editor_icon
-        data:
-          value: "{{ current_icon }}"
-      - action: input_select.select_option
-        target:
-          entity_id: input_select.musiccast_scenario_editor_master
-        data:
-          option: "{{ current_master if current_master != '' else states('input_select.musiccast_scenario_editor_master') }}"
-      - action: browser_mod.popup
-        data:
-          browser_id: "{{ browser_id }}"
-          title: "{{ 'New scenario' if scenario_id == '' else 'Edit scenario' }}"
-          content:
-            type: entities
-            entities:
-              - entity: input_text.musiccast_scenario_editor_name
-                name: Name
-              - entity: input_text.musiccast_scenario_editor_icon
-                name: Icon (mdi:...)
-              - entity: input_select.musiccast_scenario_editor_master
-                name: Master
-              - type: custom:button-card
-                name: Save
-                styles:
-                  card:
-                    - background-color: var(--primary-color)
-                    - color: var(--text-primary-color)
-                    - border-radius: 6px
-                    - height: 40px
-                tap_action:
-                  action: perform-action
-                  perform_action: script.musiccast_scenario_editor_save
-                  data:
-                    browser_id: '[[[ return window.browser_mod.browserID; ]]]'
 
   musiccast_scenario_editor_save:
     alias: "MusicCast Admin: Save scenario editor"
@@ -1202,15 +1089,25 @@ script:
       browser_id:
         description: "Browser to close popup on after save"
         default: ""
+      scenario_id:
+        description: "Scenario ID — empty for create, set for edit"
+        default: ""
+      name:
+        description: "Scenario name from the popup form"
+        default: ""
+      icon:
+        description: "Scenario icon from the popup form"
+        default: "mdi:music"
+      master:
+        description: "Master player friendly name from the popup form"
+        default: ""
     sequence:
       - variables:
-          scenario_id: "{{ states('input_text.musiccast_scenario_editor_id') }}"
-          new_name: "{{ states('input_text.musiccast_scenario_editor_name') }}"
-          new_icon: "{{ states('input_text.musiccast_scenario_editor_icon') }}"
+          new_name: "{{ name }}"
+          new_icon: "{{ icon }}"
           master_entity: >
-            {% set name = states('input_select.musiccast_scenario_editor_master') %}
             {{ expand('group.musiccast_players')
-               | selectattr('attributes.friendly_name', 'eq', name)
+               | selectattr('attributes.friendly_name', 'eq', master)
                | map(attribute='entity_id') | first | default('') }}
       # The persistor refuses a blank name or master, but a shell_command that exits
       # non-zero only writes to the log — it does not raise — so the save would look like it
@@ -1235,7 +1132,7 @@ script:
                 {%- elif new_name | trim == '' -%}
                 A scenario needs a name.
                 {%- else -%}
-                **{{ new_name }}** needs a master player — the selection was still on `---`.
+                **{{ new_name }}** needs a master player; none was picked.
                 {%- endif %}
                 Nothing was changed. Open the editor again to fill it in.
           - action: browser_mod.close_popup
@@ -1422,7 +1319,7 @@ script:
     fields:
       players:
         description: "Players to power off; omit for every MusicCast player"
-        example: "['media_player.kok', 'media_player.hall']"
+        example: "['media_player.kitchen', 'media_player.hallway']"
     sequence:
       # A `fields:` default only fills the UI service-call form; it is absent from
       # scope when a script or automation calls this one. `default(..., true)` also
@@ -1469,7 +1366,7 @@ script:
     fields:
       entity_id:
         description: "Media player entity to adjust"
-        example: "media_player.peer_stereo"
+        example: "media_player.living_room"
       direction:
         description: "Direction: 'up' or 'down'"
         example: "up"
@@ -1505,9 +1402,9 @@ script:
       # musiccast_scenario_updating, and detect_manual_scenario is gated on that flag
       # being off — and if the teardown really does abort, releasing the flag lets
       # detect_manual_scenario re-derive the truth from live group_members.
-      # Via clear_scenario rather than a direct write: the caption, uri and preset
+      # Via clear_scenario rather than a direct write: the caption and source key
       # describe what the scenario was playing and are meaningless once it is gone,
-      # and they must be blanked preset-first — an order only musiccast_set_source
+      # and they must be blanked key-first — an order only musiccast_set_source
       # keeps. The snapshot helpers are untouched, so tap-to-restore still works.
       - action: script.musiccast_clear_scenario
 
@@ -1780,7 +1677,7 @@ script:
 
       - variables:
           # Parse JSON response from shell command
-          # Shell command returns JSON like: {"media_player.peer_stereo": 0.35, "media_player.ovre_badrum": 0.3}
+          # Shell command returns JSON like: {"media_player.living_room": 0.35, "media_player.bathroom": 0.3}
           scenario_volumes: "{{ ((volumes_response.stdout | default('{}')) | from_json) if (volumes_response.stdout | default('{}')) != '' else {} }}"
 
       # Each linked member takes its stored volume. A member with no stored entry is

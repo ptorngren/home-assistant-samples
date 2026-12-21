@@ -74,8 +74,8 @@ and adopts new syntax as HA introduces it, so **no minimum version is maintained
 practical advice is simply to be current.
 
 **It is developed and run on Home Assistant OS.** Every `shell_command` and `command_line` sensor
-uses absolute `/config/packages/triangulation/…` paths, and `bt_fingerprints_persistor.sh` needs a
-working shell environment — it calls `bash`, `python3` and `base64`. Container and venv Core installs
+uses absolute `/config/packages/triangulation/…` paths, and `bt_fingerprints_persistor.py` needs a
+working `python3`. Container and venv Core installs
 are **untested rather than unsupported**: they may work if those tools are available and `/config` is
 the config directory, but nothing here has been verified against them.
 
@@ -91,14 +91,14 @@ config/
     └── triangulation/
         ├── bt_triangulation.yaml
         ├── bt_location_symmetric_ratio.yaml
-        ├── bt_fingerprints_persistor.sh
+        ├── bt_fingerprints_persistor.py
         └── data/                        (created on first write)
             ├── bt_fingerprints.json
             ├── bt_ignored.json
             └── bt_statistics.json
 ```
 
-`bt_fingerprints_persistor.sh` is easy to overlook — every fingerprint read and write goes through
+`bt_fingerprints_persistor.py` is easy to overlook — every fingerprint read and write goes through
 it, so the package does nothing without it.
 
 ### Required HACS Components
@@ -151,7 +151,7 @@ The dashboard will be accessible at: `https://your-ha-url/dashboard-bt-triangula
 
 - Copy files from `dashboards/` to your `dashboards/` directory
 - Copy all files from `packages/triangulation/` to your `packages/triangulation/` directory,
-  including `bt_fingerprints_persistor.sh`
+  including `bt_fingerprints_persistor.py`
   - The `data/` subdirectory is created by the persistor on its first write
 
 ### 3. Verify Packages Are Loaded
@@ -277,7 +277,7 @@ These files are updated automatically when you capture fingerprints or manage be
 
 #### When a write is refused
 
-Every write goes through `bt_fingerprints_persistor.sh`, which replaces each file atomically and
+Every write goes through `bt_fingerprints_persistor.py`, which replaces each file atomically and
 refuses four things outright. A refusal raises a **Triangulation: write failed** notification naming
 the reason, and the script that asked for the edit stops instead of reporting success — nothing on disk
 changes.

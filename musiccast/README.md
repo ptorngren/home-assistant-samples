@@ -2,13 +2,15 @@
 
 A Home Assistant package for multi-room audio using Yamaha MusicCast native favorites. It does two things: it gives you named scenarios — tap one to start the right music, on the right players, at the right volumes — and it keeps those scenarios alive, because MusicCast on its own does not.
 
-**The orchestration.** Define scenarios for different listening contexts, link players on demand, and let the system randomize your preset music — all from a dashboard, without touching YAML. Long-press a scenario to save the current group and volumes. Everything is set up in the UI: adding scenarios, managing players, tuning randomization.
+**The orchestration.** Define scenarios for different listening contexts, link players on demand, and let the system randomize your music — all from a dashboard, without touching YAML. Long-press a scenario to save the current group and volumes. Everything is set up in the UI: adding scenarios, managing players, tuning randomization.
+
+**The music.** Two kinds of source feed a scenario: the **favorites** stored on the master player (managed in the MusicCast app), and a **library** of sources saved from Home Assistant and shared by every scenario — Spotify playlists, albums and artists, playlists and folders on a media server, and Net Radio stations. Start something playing, hold its heading, and it is in the library.
 
 **The reliability half, which is why the package is as large as it is.** MusicCast groups come apart in specific, repeatable ways: a player drops out mid-playback; a device powers off without dissolving the group it was in; a returning device stays invisible for about ten minutes; a Net Radio favorite drifts from the station it actually plays; playback stops on its own when a stream ends, leaving a scenario reporting itself active over a silent house. Roughly half of what this package does is absorbing those, and each one is documented in [Known Limitations](#known-limitations) with what the package does about it.
 
 ⚠️ **The timing numbers that ship with this package are observations from one house, not constants.** How long a group takes to build, how long a player takes to report itself accurately, and how long a stream takes to start all vary with wiring — wired, WiFi and powerline behave very differently — and with how many players you have, their generation, and what else is on the network at that moment. A player that rejoins in 2 seconds here may take 20 elsewhere. That is why the Stability settings are exposed instead of hard-coded: the tuning surface is a feature of the problem, not clutter. Start with the defaults and change them if your house disagrees.
 
-> **Note:** This is not a replacement for the MusicCast app — you can still use it to manage rooms, favorites and routines, and presets must be maintained there. What this adds is automation and, in practice, speed: the MusicCast app is slow to link groups and often fails at it, while Home Assistant does the same job faster and more reliably, using the same native linking mechanism.
+> **Note:** This is not a replacement for the MusicCast app — you can still use it to manage rooms, favorites and routines, and favorites must be maintained there (the library is maintained from Home Assistant). What this adds is automation and, in practice, speed: the MusicCast app is slow to link groups and often fails at it, while Home Assistant does the same job faster and more reliably, using the same native linking mechanism.
 
 ## TL;DR – Quick Start
 
@@ -33,11 +35,13 @@ A Home Assistant package for multi-room audio using Yamaha MusicCast native favo
 
 ### Dashboard Views
 
-**Now Playing** — Your daily driver. Scenario buttons show active state, master player, and current source. Activate a scenario, re-randomize its preset, or save the current group and volumes. Below the scenarios: a live media player card for the active master player, and a table of presets for the current scenario with lock/exclude controls.
+**Now Playing** — Your daily driver. Scenario buttons show active state, master player, and current source. Activate a scenario, re-randomize its source, or save the current group and volumes. Below the scenarios: a live media player card for the active master player, the master's favorites, and the library in one section per type (🟢 Spotify, 📁 Server, 📻 Net Radio) — every row with lock/exclude controls for the current scenario. A type heading opens that type's browser (tap) or saves what is playing into the library (hold).
 
 **Players** — Link or unlink players to the active scenario. Linked players follow the master; unlinking leaves the player on and playing by itself. Hold to unlink *and* power it off. Changes take effect immediately without restarting the scenario.
 
-**Settings** — Scenario and preset management. Create, edit, reorder, or delete scenarios (double-tap a scenario here to move it one step later; the last one wraps to the front). See which presets are loaded on each player, including empty slots. Duplicate presets are highlighted. Also holds the **Stability** controls (see below).
+**Library** — Every library source, grouped by type, whatever scenario is active. Tap a row to rename it, double-tap to keep it out of random play in every scenario (⊘), hold to delete it (it also disappears from every scenario's lock/exclude marks).
+
+**Settings** — Scenario and preset management. Create, edit, reorder, or delete scenarios (double-tap a scenario here to move it one step later; the last one wraps to the front). See which presets are loaded on each player, including empty slots. Duplicate presets are highlighted. Also holds the **Stability** controls (see below), the **Library** card (where the Server browser opens) and the **Spotify accounts** card (which person uses which account).
 
 **Discovery** — Network scan to resolve player IP addresses. Run once after initial setup and after adding new devices.
 
@@ -63,11 +67,11 @@ If Auto-Recovery is off, or a player was reached and still could not be rejoined
 
 So every number shipped below is **an observation from one house, not a constant** — taken in an installation of around twenty MusicCast devices reachable over WiFi and powerline, on its largest scenario, which groups seven of them. A smaller installation, or one entirely on wired ethernet, will likely need lower values; a busier or slower network, higher ones. Expect to tune them. Each setting's description says which symptom means "raise this", so the tuning is diagnosable rather than guesswork: a player left silent after a recovery means one value is too low, a recovery that reports failure while the room is audibly fine means another is.
 
-Tuning is in the Settings → **Stability** block, which is split into two cards: **Timings & Limits**, which always applies, and **Recovery**, which only matters while Auto-recover is on and dims when it is off.
+Tuning is in the Settings → **Stability** block, which is split into two cards: **Scenarios**, which always applies, and **Recovery**, which only matters while Auto-recover is on and dims when it is off.
 
-The **Recovery** labels drop the word *recovery* because the card supplies it: **Max attempts** (how many times to retry a stubborn player before giving up), **Recheck after** (how long to wait before checking the fix landed — also how long playback must stay stopped before a stop counts as real rather than a blip between tracks), **Fix silence after** (how long a player must sit quiet, while the master still reports playing and the player is still linked to it, before that counts as a fault worth fixing — the wait *before* acting, where Recheck after is the wait *after*) **Re-link after** and **Check re-link after** (a silent scenario is first fixed by rebuilding the link — unlinking the players and linking them straight back, leaving the master alone so a playlist keeps its place; the first is the pause between unlink and link, the second is how long to let it settle before judging, since players do not return together and judging early falls back to restarting the station for nothing), and **Close popup after** (how long the **Undo** popup stays on screen; 0 for no popup at all, so recoveries are accepted silently, which is what you want once you trust them — a recovery that *fails* raises a notification regardless). The heading also covers a read-only status line showing the last scenario, the favorite it would restore, and how many recoveries are currently failing — counted per scenario and per player, since a player that recovers successfully drops out of the count and activating a scenario clears it.
+**Recovery** holds: **Max attempts** (how many times to retry a stubborn player before giving up), **Recheck after** (how long to wait before checking the fix landed — also how long playback must stay stopped before a stop counts as real rather than a blip between tracks), **Fix silence after** (how long a player must sit quiet, while the master still reports playing and the player is still linked to it, before that counts as a fault worth fixing — the wait *before* acting, where Recheck after is the wait *after*) **Re-link after** and **Check re-link after** (silent players are first fixed by rebuilding their link — unlinking just those players and linking them straight back, leaving the master and the players still playing alone so a playlist keeps its place; the station is restarted only if every player is still silent after that; the first is the pause between unlink and link, the second is how long to let it settle before judging, since players do not return together and judging early falls back to restarting the station for nothing), and **Close popup after** (how long the **Undo** popup stays on screen; 0 for no popup at all, so recoveries are accepted silently, which is what you want once you trust them — a recovery that *fails* raises a notification regardless). The heading also covers a read-only status line showing the last scenario, the source it would restore (a favorite or a library source), and how many recoveries are currently failing — counted per scenario and per player, since a player that recovers successfully drops out of the count and activating a scenario clears it.
 
-**Timings & Limits** holds the settings that apply whether or not Auto-recover is on:
+**Scenarios** holds the settings that apply whether or not Auto-recover is on:
 
 - **Settle between steps** — the unit the waits between grouping steps are expressed in; unjoin, join and stop each wait a documented multiple of it. A device does not report its own new role fast enough to wait on, so these are deliberate blind waits. Raise it on slower hardware.
 - **Trust dropout after** — how long a player must be *absent from the group* before that counts as a real dropout. A player that comes straight back cancels the wait, so only persistent absences reach it. Distinct from **Fix silence after**, which watches a member that is still enrolled but has gone quiet: this one watches membership, that one watches sound.
@@ -75,6 +79,8 @@ The **Recovery** labels drop the word *recovery* because the card supplies it: *
 - **Drop scenario lock after** — a safety net rather than a timing parameter. While the package is rebuilding a group it raises a lock that stands down drop detection, the volume sync and the caption check; if the script holding it dies part-way the lock would otherwise stay up silently and the package would stop noticing faults. This releases it and logs a warning. It must exceed the longest scenario rebuild your house performs — raise it if it ever fires during a real activation.
 - **Report failure after** — how long a scenario may be starting, or shutting down, before the package reports that it has failed. A device refusing a group call stops the activation where it stands, and everything that would otherwise report a problem runs later in the same script, so the failure is silent by construction: powered-on players, no music, and nothing said. This watches from outside the scripts and raises a notification naming the scenario. It only reports — clearing the lock is the setting above — so it is much the shorter of the two, and it must still outlast a legitimate rebuild.
 - **Report offline player after** — how long a player of the playing scenario may be out of Home Assistant's reach (unplugged, or off the network) before a notification names it. It answers the first question in a silent room — "why is there no sound?" — since an offline player does not come back by itself and nothing can rejoin it. The player rejoins by itself once its power or network is fixed, and the notification then clears. It only reports, so it applies with Auto-recover off too. 0 = never report.
+- **Shuffle playlists** (`input_boolean.musiccast_shuffle`) — a playlist starts with its source's shuffle on; off, with shuffle off, at its first track. Default off.
+- **Start at a random track** (`input_boolean.musiccast_shuffle_skip`) — only with shuffle on (the row dims while shuffle is off): once a playlist plays, skip to a random track, since a shuffled playlist still opens at its first one. The group is muted until the jump, so the first track is not heard. Library Spotify and Server rows only, not favorites. Default off.
 - **Debug logging** — diagnostic logging, off in normal use. Worth turning on when investigating why a scenario misbehaved: auto-recovery heals some faults within seconds, so the only trace of an incident can otherwise be the single line saying it was fixed.
 
 and two more that are deliberately **not** recovery settings:
@@ -87,8 +93,10 @@ and two more that are deliberately **not** recovery settings:
 ## Key Concepts
 
 - **Scenario** — A named listening context: a master player, a set of linked players, saved volumes, and a preset source. Examples: "Morning" (kitchen only, quiet), "Dinner" (kitchen + living room, medium), "Sauna" (sauna + outdoor, loud).
-- **Preset** — A MusicCast favorite stored on the device (net radio station, Spotify artist/playlist, etc.). Up to 40 per player, managed in the MusicCast app. When a scenario activates, the system picks a preset from the master player and starts playback.
-- **Randomization** — Each preset has a state per scenario. States are independent per scenario — locking a preset for "Morning" does not affect "Dinner".
+- **Preset** (favorite) — A MusicCast favorite stored on the device (net radio station, Spotify artist/playlist, etc.). Up to 40 per player, managed in the MusicCast app. Favorites stay on their player: they are never copied into the library.
+- **Library** — Sources saved from Home Assistant, shared by every scenario whatever its master: Spotify (playlist, album, artist, track), Server (a playlist or folder on a media server the player reaches by DLNA, through its own *Server* input) and Net Radio stations. Each entry is a typed key plus a label you can rename.
+- **Source** — Either of the two. When a scenario activates, the system picks one from the master's favorites and the library together and starts playback.
+- **Randomization** — Each source has a state per scenario. States are independent per scenario — locking a preset for "Morning" does not affect "Dinner".
   - **Normal** — included in random selection
   - **Locked** — always plays on activation
   - **Excluded** — never selected
@@ -96,6 +104,7 @@ and two more that are deliberately **not** recovery settings:
 - **Overlay Player** — A player joined dynamically to a playing scenario's master by an automation, without being a scenario member (e.g. a patio speaker linked while the kitchen door is open). The active scenario and playing preset are untouched; extra members are tolerated by scenario detection, and master volume changes propagate to all linked players. See Customization → Overlay Players.
 - **Multi-Zone Devices** — Some devices expose multiple players (e.g., Zone 2 on an AV receiver), but Zone 2 players cannot currently be used as a scenario master — they share their parent device's IP address and preset list.
 - **Stereo Pairs** — Stereo pair slaves must be manually excluded in the Settings view.
+- **Spotify account** — Library Spotify entries play through a Spotify account in Home Assistant. Each person can be mapped to their own account (Settings → **Spotify accounts**); an entry plays through the account that saved it. See *Prerequisites → Spotify*.
 - **Terminology** — The MusicCast app has **rooms**, **favorites**, and **routines**, whereas Home Assistant uses **zone** for geographic areas and **scene** for saved entity states. In this package: **player** = MC room, **preset** = MC favorite, **scenario** ≈ MC routine.
 
 ---
@@ -128,6 +137,21 @@ Verify: Settings → Devices & Services → Yamaha MusicCast. All your players s
 ### Static IP Addresses
 
 Player IP addresses are resolved once via network scan and stored. If your devices use DHCP and their IPs change, preset loading will break until you re-run the scan. **Static IP addresses (or DHCP reservations) are strongly recommended.**
+
+### Spotify (optional)
+
+Needed only for the library's Spotify entries; favorites holding Spotify content play without it. Server and Net Radio need nothing extra.
+
+- **The Home Assistant Spotify integration**, set up with one entry per Spotify account. Its own setup asks for a Spotify **developer app** (client id and secret) — the integration's documentation walks through it.
+- **Spotify Premium** for every account: the developer portal needs it, and so does controlling playback.
+- **Spotify's developer terms apply to you, not to this package.** A developer app in development mode is meant for a few known users, and the terms restrict storing Spotify content; the library stores only the entry's id and your own label. Read the terms before relying on it.
+
+**A second account** (another person in the house) uses the same developer app:
+1. In Spotify's developer dashboard, open the app → **User Management** and add the person (full name and their Spotify e-mail). Without this, Home Assistant's error says developer apps on free accounts can no longer use the API — misleading: adding the user fixes it.
+2. In Home Assistant, open the Spotify integration → **Add account**. Spotify's consent page opens as whoever is logged in to Spotify in that browser: choose **Not you?** and log in as the other person (or log out at spotify.com first). Do not let the Home Assistant dialog close or expire mid-login — it then fails with an error and has to be started again.
+3. In the dashboard, Settings → **Spotify accounts**, map that person to the new account.
+
+**How the account is chosen.** Saving and browsing use the account mapped to the logged-in Home Assistant user. A library entry remembers the account that saved it and always plays through it. Without a mapping, the **default** account is used: the row shown blue in the Spotify accounts card (double-tap another row to make it the default), or, with no rows at all, the first Spotify account Home Assistant lists. Automations have no user, so they use the default too.
 
 ### Required HACS Components
 
@@ -190,22 +214,18 @@ config/
         ├── mixer.yaml
         ├── stabilizer.yaml
         ├── media_players.yaml
+        ├── library.yaml
         ├── musiccast_local.yaml        ← put site-specific automations here
-        ├── scenario_persistor.sh
-        ├── media_players_writer.sh
-        ├── media_players_reader.sh
-        ├── musiccast_presets_fetcher.sh
-        ├── randomization_persistor.sh
-        ├── group_state_reader.sh
+        ├── *.sh, *.py                  ← helper scripts; copy them all
         └── data/
             ├── media_players.include   ← ships with a placeholder; copy it, do not skip it
             ├── scenarios.json          ← scenario metadata (created on first scenario)
             ├── media_players.csv       ← player IPs (created by network scan)
-            └── ...                     ← scenario_*.csv and presets_*.csv created as you add scenarios
+            └── ...                     ← the rest is created as you use the dashboard
 ```
 
-The `.sh` scripts do not need to be made executable — every `shell_command` invokes them as
-`bash /config/packages/musiccast/<script>.sh`, so file permissions do not matter. This means you can
+The scripts do not need to be made executable — every `shell_command` invokes them through
+`bash` or `python3`, so file permissions do not matter. This means you can
 install the package with the File Editor add-on or a Samba share alone, without terminal access.
 
 ⚠️ **`data/media_players.include` must be in place before you start Home Assistant.** It is the one
@@ -233,8 +253,9 @@ packages/musiccast/data/media_players.csv
 Home Assistant loads its configuration, so a config restored from a repository that omits it will not
 start — and the scan that would recreate it cannot run until Home Assistant is up.
 
-Everything else in `data/` — `scenarios.json`, `scenario_*.csv`, `presets_*.csv` — *is* your
-configuration: scenario definitions, per-player volumes and preset states, all edited through the
+Everything else in `data/` — `scenarios.json`, `scenario_*.csv`, `presets_*.csv`, `library.csv`,
+`spotify_accounts.csv` — *is* your configuration: scenario definitions, per-player volumes, source
+states, the library and the account mapping, all edited through the
 dashboard rather than by hand. Keeping those in version control gives you the only backup they have.
 
 ### 3. Enable Packages
@@ -269,8 +290,9 @@ the value this package intends. So on a fresh install every timing sits at its l
 **Auto-recover is off**: the recovery behaviour described above is present but disabled.
 
 Open the **Settings** view and **hold the Stability header card**. It offers to reset every setting to
-its default; accept. That one action turns Auto-recover on and sets every timing to the shipped value,
-which is also what the Guide view's defaults table lists.
+its default; accept. That one action turns Auto-recover on, sets every timing to the shipped value,
+turns shuffle and the random start off and blanks the Server browse root — which is also what the
+Guide view's defaults table lists. The Spotify account mapping is left alone.
 
 You only need it once, on a new installation. Afterwards the same gesture is how you get back to a
 known starting point if tuning has wandered.
@@ -325,13 +347,25 @@ Open the **Settings** view:
 
 ### Now Playing
 
-The main view. Shows the active scenario with a now-playing card at the top, followed by scenario buttons for quick switching, a mini media player and presets for the active master player.
+The main view. Shows the active scenario with a now-playing card at the top, followed by scenario buttons for quick switching, a mini media player, the master's favorites and the library.
 
 <img src="docs/NowPlaying.jpg" width="20%" alt="Now Playing">
 
 **What you see:**
-- **Now-playing card** — Active scenario name, current preset title, and playback controls
-- **Scenario buttons** — One button per scenario; tap to activate (or restore a dropped scenario, keeping the source — see Auto-Recovery), double-tap to re-randomize the preset, hold to save the current group and volumes
+- **Now-playing card** — Active scenario name, current source title, and playback controls
+- **Scenario buttons** — One button per scenario; tap to activate (or restore a dropped scenario, keeping the source — see Auto-Recovery), double-tap to re-randomize the source, hold to save the current group and volumes
+- **⭐ Favorites on *master*** — The master's favorites, one row per filled slot
+- **🟢 Spotify, 📁 Server, 📻 Net Radio** — The library, one section per type, sorted by label
+
+**Source rows (favorites and library alike):**
+- **Tap** — Play it now
+- **Double-tap** — Lock it: always plays when this scenario starts
+- **Hold** — Exclude it from random picks for this scenario (it can still be tapped). A library row marked ⊘ in the Library view is excluded already; hold includes it for this scenario
+
+**Type headings:**
+- **Tap — browse.** 🟢 Spotify points your Spotify account at the master and opens Spotify's web player in a new tab; pick anything there. 📁 Server and 📻 Net Radio open Home Assistant's **Media** page on the master, at its Server or Net Radio menu (Server opens at the **Server browse root**, if set). Pick something there and it plays. The highlight stays on the row that was playing before: Home Assistant did not start the pick, so it cannot know what it is. Hold the heading to save it, or tap its row if it is already in the library.
+- **Hold — save what is playing** into the library, labelled with the source's own name (rename it in the Library view). Spotify saves what your account plays; Server saves the folder or playlist the master plays from; Net Radio saves the station the master played last, also one started outside Home Assistant. A popup says what was saved, or why not.
+- **No save while a favorite plays.** Favorites stay on their player, so holding a heading while a favorite is playing is refused with a popup saying so. Tapping the Spotify or Server heading counts as leaving the favorite: pick something and hold the heading to save it.
 
 ### Players
 
@@ -342,12 +376,25 @@ Full list of MusicCast players with individual volume sliders. Active players (c
 **What you see:**
 - **Volume sliders** — Adjust volume per player; changes sync to all group members automatically
 - **Mute toggle** — Per-player mute button
+- **Restart button** (↻, right edge) — Greyed out on a player with no IP address of its own, such as the second zone of an AV receiver
 - Powered-on players show a filled slider; linked players have blue text; the master player has a blue border
 
 **Player actions:**
 - **Tap** — Link or unlink the player to/from the active scenario's master
 - **Double-tap** — Toggle power on/off
 - **Hold** — Unlink and power off
+- **Tap ↻** — Restart the player, after a confirmation. It drops off the network for about 20 s and comes back with input, volume and IP unchanged. Calls `script.musiccast_restart_player`, which sends the YXC `system/requestNetworkReboot` to the IP from the last network scan
+
+### Library
+
+Every library source, grouped by type and sorted by label, shown whatever scenario is active (Now Playing shows the library only while a scenario is).
+
+<img src="docs/Library.jpg" width="20%" alt="Library">
+
+**Row actions:**
+- **Tap** — Rename it. The name is yours; the source behind it is unchanged
+- **Double-tap** — Keep it out of random play in every scenario: the row dims with ⊘, and on Now Playing it shows as excluded unless a scenario includes it (hold it there). Double-tap again to undo. Each scenario's own include or exclude is kept either way
+- **Hold** — Delete it, after a confirmation. It is also removed from every scenario's lock/exclude marks
 
 ### Settings
 
@@ -356,11 +403,14 @@ The setup view. Shows all scenarios and all players in a grid, with the preset l
 <img src="docs/Setup.jpg" width="20%" alt="Settings">
 
 **What you see:**
-- **Stability** — Toggle auto-rejoin, tune the retry cap and the waits, cap the volumes the package applies, and see the last scenario, its favorite, and any currently failing rejoins (see Auto-Recovery above)
+- **Stability** — Toggle auto-rejoin, tune the retry cap and the waits, cap the volumes the package applies, set shuffle, and see the last scenario, its last source (with its type, e.g. "— Net Radio" or "— Spotify"), and any currently failing rejoins (see Auto-Recovery above)
+- **Scenario editor** — A popup with name, icon and master player, opened from the Scenarios header (new) or a scenario tile (edit)
 - **Scenarios grid** — Tap to edit, hold to delete; tap the header card to create a new scenario
 - **Players grid** — Tap a player to view its presets; hold to exclude/include from the active player pool
 - **Media Players header card** — Tap to refresh all presets from all devices; **double-tap** for a table of which favorites are shared across players; **hold to check every favorite** (see below)
 - **Preset list** — All preset slots for the selected players, including empty slots. Duplicates are highlighted. Source type is reflected per preset. A favorite in *italics* is on no other player — deliberately faint, a hint rather than a warning.
+- **Library** — **Server browse root**: the Server menu folder the 📁 Server heading opens at, written as the menu shows it, `<server>/<folder>/…` (e.g. `My NAS/Music/Playlists`). Blank opens at the top of the Server input
+- **Spotify accounts** — Tap the header to map a person to a Spotify account. On a row: tap to change the account, double-tap to make it the default (the default row is blue), hold to remove the mapping (that person then uses the default). See *Prerequisites → Spotify*
 
 #### Checking favorites
 
@@ -454,11 +504,12 @@ load, so until they are reloaded an excluded player still triggers drop and sile
 
 ### Tuning Randomization
 
-In the **Now Playing** view, preset tiles for the active scenario show current state:
+In the **Now Playing** view, favorite and library rows for the active scenario show current state (double-tap = lock, hold = exclude). There is one lock per scenario, across favorites and library: locking a row unlocks any other.
 - No icon — included in random selection
 - 🔒 — locked: always plays when the scenario activates. Useful when you always want to start with a specific preset (e.g. the morning news). You can still re-randomize to a different preset after activation.
 - ⊘ — excluded: never selected during randomization, but can still be played manually. Useful for seasonal presets (e.g. a Christmas playlist) that you want available but not in the regular rotation.
-- ⚠ — duplicate: the same preset text appears more than once on this player. Informational only; duplicates can be played and locked/excluded independently.
+  A library source marked ⊘ in the Library view starts out excluded in every scenario; hold it in a scenario to include it there. Changing the mark later leaves each scenario's own choice alone.
+- ⚠ — duplicate (favorites only): the same preset text appears more than once on this player. Informational only; duplicates can be played and locked/excluded independently.
 
 ---
 
@@ -477,6 +528,17 @@ Here's how I use it day-to-day. The scenarios are set up around how we actually 
 ---
 
 ## Known Limitations
+
+<details>
+<summary><strong>Changes made outside Home Assistant are not tracked</strong></summary>
+
+The package assumes music is started from Home Assistant and ignores external changes.
+Switching playlist in the Spotify app, or starting a source or linking players in the MusicCast app, works, but the package does not notice or correct it:
+captions, highlights and resume decisions keep following what Home Assistant last started.
+
+This is a design decision. Guarding against every outside change would make the system much more complicated for little gain.
+
+</details>
 
 <details>
 <summary><strong>The favorite check proves a favorite started, not that it made a sound</strong></summary>
@@ -516,9 +578,69 @@ For scenario management, use single-tap to link/unlink players while keeping the
 </details>
 
 <details>
-<summary><strong>Presets are managed in the MusicCast app</strong></summary>
+<summary><strong>Favorites are managed in the MusicCast app</strong></summary>
 
-You cannot add, delete, or rename presets from HA. The package reads and plays them; the MusicCast app owns them.
+You cannot add, delete, or rename favorites from HA. The package reads and plays them; the MusicCast app owns them. The library is the Home Assistant side: anything saved there is added, renamed and deleted from the dashboard.
+
+</details>
+
+<details>
+<summary><strong>Shuffle and random start are brittle</strong></summary>
+
+Neither app supports them properly, so the package works around them. Spotify owns shuffle per account, not per speaker; recalling a Spotify favorite turns shuffle off; and playing a favorite saved under another account flips shuffle on whatever the default account plays elsewhere. Re-starting the Spotify playlist that is already playing reuses its shuffled order, so the random start can land on the same track. Expect shuffle to be right most of the time, not always.
+
+</details>
+
+<details>
+<summary><strong>Spotify browse opens Spotify's own player</strong></summary>
+
+Tapping the 🟢 Spotify heading opens Spotify's web player rather than a browser inside Home Assistant, because Home Assistant's media browser lists only the first 48 playlists of an account. Pick in the web player; the music plays on the master.
+
+</details>
+
+<details>
+<summary><strong>Saving from Spotify reads Home Assistant's internal storage</strong></summary>
+
+Holding 🟢 Spotify asks Spotify's Web API what the account plays, using the access token of Home Assistant's own Spotify integration. Home Assistant offers no supported way to hand that token on, so the package reads it from `.storage/core.config_entries`. That file's format is internal and can change in any Home Assistant release; saving from Spotify would then fail with "no Spotify token for *account*". Playing and browsing do not use it.
+
+</details>
+
+<details>
+<summary><strong>Spotify's view of the players is brittle</strong></summary>
+
+Spotify plays only on devices it lists for the account, and the package has to find the master in that list by name. Neither the list nor the names are reliable:
+
+- **A player can be missing.** Home Assistant's copy of the list can lag by minutes, and a player Spotify has not seen recently may not be listed at all. A missing master makes browse and play fail with "*player* is not among Spotify's devices". Open the Spotify app and pick the player there once; it then appears in the list.
+- **Names change with the group.** A grouped master can be listed as "*name* + *n* …" and a stereo pair as "(Linked) *name*". The package matches these forms, but any other naming Spotify adopts would make the master unfindable until the match is extended.
+- **The name must be the same in both places.** The match uses the player's name in Home Assistant, so a player Spotify knows by another name is not found. Keeping the Home Assistant name the same as the MusicCast app's is the safe choice (not verified that Spotify always uses the app's name).
+
+</details>
+
+<details>
+<summary><strong>Playing through a Spotify account takes the speaker over</strong></summary>
+
+A library entry plays through the account that saved it. If someone is listening on that account elsewhere, Spotify moves the playback to the master — that is how Spotify Connect works. An entry with no owner (saved before accounts were mapped) plays through the default account, which may not reach another account's private playlist (not verified).
+
+</details>
+
+<details>
+<summary><strong>Server: browsing on after a pick saves the wrong folder</strong></summary>
+
+A Server save reads the path back from the player's own menu. If you pick a playlist on the Media page and then browse on to another folder before holding the heading, the folder you browsed to is saved. Save straight after the pick. If the menu has moved in a way the path cannot be rebuilt from, the save is refused and says so. A folder or playlist name containing `/` cannot be saved.
+
+</details>
+
+<details>
+<summary><strong>Browsing away from a favorite and picking nothing lets the favorite be saved</strong></summary>
+
+Home Assistant cannot see what you pick in Spotify's web player or on the Server menu, so opening either one is taken as leaving the favorite that is playing. If you open it, pick nothing and then hold the heading, that favorite is saved to the library like any other source. Remove it in the Library view if that was not intended. Net Radio does not need this, because a station change is detected.
+
+</details>
+
+<details>
+<summary><strong>Net Radio is replayed by search</strong></summary>
+
+A saved station is found again by searching its name and matching the station's logo id, since the player offers nothing more stable to address. If the search finds no match, the row does not play and a notification says so; play the station from the Media page and save it again.
 
 </details>
 
@@ -616,24 +738,13 @@ This applies only to the Undo popup. A *failed* rejoin is reported as a persiste
 </details>
 
 <details>
-<summary><strong>Sources are capped at 40 per player, and maintained only in the MusicCast app</strong></summary>
+<summary><strong>Favorites are capped at 40 per player</strong></summary>
 
-Everything this package plays is a favorite stored on the device, so the device's own limits are the package's limits. Each player holds **at most 40**, and they can only be created, edited or reordered in the MusicCast app — there is no way to add one from Home Assistant, and no way to copy a set between players.
+Favorites are stored on the device, so the device's own limits apply. Each player holds **at most 40**, and they can only be created, edited or reordered in the MusicCast app — there is no way to copy a set between players.
 
 **Spotify favorites appear to be capped lower than 40**, separately from the overall limit. Saving one past that point produces an error in the MusicCast app. The exact number is not established here — it was seen once in practice and has not been measured — so treat it as "fewer than 40" rather than a specific figure.
 
-Both are consequences of playing by preset slot rather than by content reference. They would not apply to a package that could hand a player an arbitrary URI; see the roadmap for why that is a substantial rewrite rather than a setting.
-
-</details>
-
-<details>
-<summary><strong>Arbitrary Spotify content cannot be started from Home Assistant</strong></summary>
-
-MusicCast devices are Spotify Connect receivers — that is how Spotify content is saved and played on them, and the device pulls the stream from Spotify itself. What this package cannot do is hand a *specific* Spotify URI to a player from Home Assistant: the device API plays a favorite by slot (`presets:N`), and preset metadata carries no Spotify identity, so there is nothing to address.
-
-Spotify content is therefore used exactly like every other source — saved as a favorite in the MusicCast app, then played by slot. Starting a chosen playlist from Home Assistant would mean transferring a Spotify Connect session to the player, which is a different mechanism from the preset playback this package is built on.
-
-To add new Spotify content, save it as a favorite in the MusicCast app. It appears in the preset list once the cache is rebuilt — at the next scenario activation, or immediately if you tap the **Media Players** header in Settings — and behaves like any other preset from that point on.
+The library has neither limit, and is shared by every player: save the source there instead.
 
 </details>
 
@@ -656,9 +767,9 @@ The fetcher is optimised to store only the two fields actually used (`text` and 
 </details>
 
 <details>
-<summary><strong>Only tested with Net Radio, server lists, and Spotify favorites</strong></summary>
+<summary><strong>Only tested with Net Radio, server lists, and Spotify</strong></summary>
 
-Any source saved as a MusicCast favorite should work in principle, but other source types (Tidal, Napster, FM, etc.) have not been verified.
+Any source saved as a MusicCast favorite should work in principle, but other source types (Tidal, Napster, FM, etc.) have not been verified. Deezer, JUKE and Napster also appear among the players' inputs and should work in theory; untested.
 
 </details>
 
@@ -738,6 +849,18 @@ A player of the playing scenario has been out of contact for **Report offline pl
 </details>
 
 <details>
+<summary><strong>Notification: "MusicCast: scenario started without some players"</strong></summary>
+
+The scenario is playing on its master, but the named players did not join its group, so their rooms are silent. The master accepted the start; it refused to add those members.
+
+**Fix:**
+1. Tap the scenario twice — off, then on — since a group call that failed once often succeeds
+2. If it fails again, restart the master from the MusicCast app, then tap the scenario
+3. If that does not help either, the named players may be stuck in a group that no longer exists — see *"did not start"* below, which describes that state and its fix
+
+</details>
+
+<details>
 <summary><strong>Notification: "MusicCast: &lt;scenario&gt; did not start"</strong></summary>
 
 The activation was still running when **Report failure after** elapsed, so it has failed. This is the
@@ -812,14 +935,25 @@ The alternative — server-side streaming via Music Assistant — was removed be
 - Native playback is more reliable (no server dependency, no stream buffering)
 - Preset management stays in the MC app where users are already familiar with it
 
-Spotify works the same way: the devices are Spotify Connect receivers, so Spotify playlists, artists and "artist radio" are saved as MusicCast favorites and played by slot, exactly like net radio stations. What this package does not do is start a *chosen* Spotify URI from Home Assistant — see the limitation of that name. The result is good source variety with no streaming server in the path.
+The library keeps that property: no streaming server sits in the path. Spotify entries hand the player a Spotify Connect session (the device fetches the stream itself), Server entries walk the player's own Server menu so the playlist becomes the device's own queue, and Net Radio entries search the player's own Net Radio input.
+
+</details>
+
+<details>
+<summary><strong>Adding a library type</strong></summary>
+
+A library key is `<type>:<rest>`. One dispatcher, `script.musiccast_play_source`, reads the type and calls `script.musiccast_play_<type>`, so a new type needs only its own play script — the dispatcher, the mixer and the library storage are untouched. Contract:
+
+- **Fields:** `key` (the full key), `master` (entity_id).
+- **Returns** (stop with a response variable), either `{sent: true, caption, name, input}` once the request is sent — the dispatcher then checks the master reaches `playing` and resends once — or a final `{ok: true, caption}` once playback is verified, or `{ok: false, reason: "..."}` when the key does not play.
+- **Optional:** a browse script and a save script for the heading's tap and hold, and a section on Now Playing and in the Library view.
 
 </details>
 
 <details>
 <summary><strong>Package Structure</strong></summary>
 
-The package is split across four YAML files by concern:
+The package is split across five YAML files by concern:
 
 **`orchestrator.yaml`** — Scenario management and transport control: create, edit, reorder and delete scenarios; expose scenario config (master, members, names, icons); link and unlink individual players; tear a group down; capture and restore volumes; scripts backing the scenario editor; automations for detecting manual player changes.
 
@@ -828,6 +962,8 @@ The package is split across four YAML files by concern:
 **`stabilizer.yaml`** — Keeping a playing scenario playing: the detectors that notice a player has dropped out or fallen silent, the recovery scripts they call, their Undo counterparts, the Stability settings that tune them, and the two diagnostics. Separate because it answers to faults rather than to you — nothing in it is triggered by pressing anything. The file boundary is not a dependency boundary, and the file's header says which parts it depends on: scenario detection, the shared guard and the playing-source writers stay in `orchestrator.yaml`.
 
 **`media_players.yaml`** — Discovery and configuration: expose all MusicCast players and their IPs, fetch and cache preset lists, network scan.
+
+**`library.yaml`** — Sources and how they play: the library and its storage, the dispatcher every source plays through (favorites included), one play script per type, the browse and save scripts behind the type headings, the Spotify account lookup, and the shuffle settings.
 
 Alongside them sits one file that is yours, not the package's:
 
@@ -853,17 +989,19 @@ script.musiccast_scenario_toggle
                 ├─ Read master IP from sensor.musiccast_player_ips
                 ├─ Fetch presets via HTTP: GET /YamahaExtendedControl/v1/netusb/getPresetInfo
                 ├─ Read randomization state from presets_{id}.csv
-                ├─ Select preset (locked → play that one; else random from non-excluded)
-                ├─ Record the choice (slot, caption, source type) so the dashboard can show it
+                ├─ Select a source from favorites + library (locked → that one; else random from non-excluded)
+                ├─ Record the choice (key, caption) so the dashboard shows at once what is starting
                 ├─ Apply saved volumes from scenario_{id}.csv   ← before playback, not after
-                ├─ Play via media_player.play_media
-                ├─ Wait "Trust players after" (input_number.musiccast_activation_settle)
-                └─ Verify the master actually reached 'playing'; warn + notify if it never did
+                ├─ Call script.musiccast_play_source with the chosen key
+                │       ├─ Hand the key to script.musiccast_play_<type>
+                │       ├─ Verify the master actually reached 'playing'; warn + notify if it never did
+                │       └─ Wait "Trust players after" (input_number.musiccast_activation_settle)
+                └─ A drawn (not locked) key that did not play gets one more draw from the rest
 ```
 
 **Two details in that order are load-bearing.** Volumes are applied **before** `play_media`, not as a
 step of the toggle — a scenario saved loud would otherwise announce itself at the old volume first.
-And the last two steps are what catch a dead favorite: `play_media` and the device's own `recallPreset`
+And the dispatcher's check is what catches a dead favorite: `play_media` and the device's own `recallPreset`
 both report success when a stored favorite has gone dead, and playback simply never starts — so the
 master is checked afterwards rather than trusted.
 
@@ -876,7 +1014,9 @@ master is checked afterwards rather than trusted.
 |---|---|---|
 | `data/scenarios.json` | JSON | Scenario metadata: `{id: {name, icon}}` |
 | `data/scenario_{id}.csv` | CSV | Group + volumes: `entity_id:volume` per line, master first |
-| `data/presets_{id}.csv` | CSV | Randomization state: `preset_num,state` (L=locked, X=excluded) |
+| `data/presets_{id}.csv` | CSV | Randomization state: `source_key,state` per line (L=locked, X=excluded); a favorite's key is `preset:N` (a bare `N` is still read) |
+| `data/library.csv` | CSV | The library: header `key,label,account`, then one source per line; `account` is the entity_id of the Spotify account that saved it (blank for other types) |
+| `data/spotify_accounts.csv` | Text | Person → Spotify account: `person.x=media_player.spotify_x` per line, no header; the first line is the default |
 | `data/media_players.csv` | CSV | Player IPs: `ip=entity_id` per line |
 | `data/media_players.exclude` | Text | Excluded players: one entity_id per line |
 | `data/media_players.include` | Text | Active players: auto-generated from csv minus exclusions. **Ships with a placeholder entity and must exist before HA starts** — it is read at configuration load by `group.musiccast_players` and the automation triggers |
@@ -908,6 +1048,12 @@ All files are plain text and human-readable, but are managed by the system and m
 | `input_number.musiccast_offline_timeout` | input_number | "Report offline player after" — how long a player of the active scenario may be out of contact before a notification names it (0 = never). Reports only |
 | `input_text.musiccast_activation_target` | input_text | The scenario an activation is trying to start, written before any device is touched. The only record of the target while an activation is in flight, and what lets a failure name the scenario rather than a flag |
 | `input_text.musiccast_recovery_attempts` | input_text | Per-player count of consecutive failed recoveries, as JSON. Cleared when a player recovers or a scenario is activated |
+| `input_text.musiccast_active_source` | input_text | Key of the source playing on the active scenario (`preset:N`, `spotify:…`, `server:…`, `netradio:…`); blank when it was started outside Home Assistant |
+| `sensor.musiccast_library` | sensor | The library (from `library.csv`): `items` = `[{key, label, account}]` |
+| `sensor.musiccast_spotify_accounts` | sensor | Person → account mapping (from `spotify_accounts.csv`), with `default` and `default_person` |
+| `input_boolean.musiccast_shuffle` | input_boolean | "Shuffle playlists" — start playlists with their source's shuffle on. Default off |
+| `input_boolean.musiccast_shuffle_skip` | input_boolean | "Start at a random track" — with shuffle on, skip to a random track once playing, muted until the jump. Library Spotify and Server rows only. Default off |
+| `input_text.musiccast_server_browse_root` | input_text | "Server browse root" — the Server menu folder the 📁 Server heading opens at; blank = the top |
 
 </details>
 
@@ -915,7 +1061,7 @@ All files are plain text and human-readable, but are managed by the system and m
 <summary><strong>Core Files</strong></summary>
 
 - **Dashboard:** `dashboards/musiccast.yaml`
-- **Core packages:** `packages/musiccast/orchestrator.yaml`, `packages/musiccast/mixer.yaml`, `packages/musiccast/stabilizer.yaml`, `packages/musiccast/media_players.yaml`
+- **Core packages:** `packages/musiccast/orchestrator.yaml`, `packages/musiccast/mixer.yaml`, `packages/musiccast/stabilizer.yaml`, `packages/musiccast/media_players.yaml`, `packages/musiccast/library.yaml`
 - **Site-specific:** `packages/musiccast/musiccast_local.yaml`
 - **Data files:** `packages/musiccast/data/`
 

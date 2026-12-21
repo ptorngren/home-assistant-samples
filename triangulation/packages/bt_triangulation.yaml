@@ -123,18 +123,21 @@ shell_command:
   # persistor refuses any write holding fewer entries than the file already does, which is what a
   # document rebuilt from a sensor that could not read its file looks like.
   bt_fingerprint_database_write: >-
-    bash /config/packages/triangulation/bt_fingerprints_persistor.sh write fingerprints
+    python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py write fingerprints
     "{{ json_content | to_json | base64_encode }}" {{ 'allow-shrink' if allow_shrink | default(false) | bool(false) else '' }}
-  bt_fingerprint_database_read: 'bash /config/packages/triangulation/bt_fingerprints_persistor.sh read fingerprints'
+  bt_fingerprint_database_read: 'python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py read fingerprints'
   # Restoring a beacon from the global ignore list is the one routine shrink in the package, so this
   # command carries the flag too.
   bt_ignored_write: >-
-    bash /config/packages/triangulation/bt_fingerprints_persistor.sh write ignored
+    python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py write ignored
     "{{ json_content | to_json | base64_encode }}" {{ 'allow-shrink' if allow_shrink | default(false) | bool(false) else '' }}
-  bt_ignored_read: 'bash /config/packages/triangulation/bt_fingerprints_persistor.sh read ignored'
+  bt_ignored_read: 'python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py read ignored'
   # No flag: nothing shrinks statistics through the persistor - bt_clear_statistics bypasses it.
+  # With `append`, json_content is one scan for one location and the persistor extends the history
+  # in the file; without it, json_content is the complete document.
   bt_statistics_write: >-
-    bash /config/packages/triangulation/bt_fingerprints_persistor.sh write statistics
+    python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py
+    {{ 'append' if append | default(false) | bool(false) else 'write' }} statistics
     "{{ json_content | to_json | base64_encode }}" {{ 'allow-shrink' if allow_shrink | default(false) | bool(false) else '' }}
   # Wrapped in bash -c: without a template in the command, HA runs shell_command through exec
   # rather than a shell, so && and > would be passed to mkdir as literal arguments.
@@ -170,7 +173,7 @@ command_line:
   - sensor:
       name: "BT Fingerprint Database File"
       unique_id: bt_fingerprint_database_file
-      command: 'bash /config/packages/triangulation/bt_fingerprints_persistor.sh read fingerprints'
+      command: 'python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py read fingerprints'
       json_attributes:
         - fingerprints
         # The location list this document was last written against - what makes a change to that list
@@ -226,7 +229,7 @@ command_line:
   - sensor:
       name: "BT Ignored Beacons"
       unique_id: bt_ignored_beacons
-      command: 'bash /config/packages/triangulation/bt_fingerprints_persistor.sh read ignored'
+      command: 'python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py read ignored'
       json_attributes:
         - ignored
       value_template: "{% if value_json.ignored %}{{ value_json.ignored | length }}{% else %}0{% endif %}"
@@ -239,7 +242,7 @@ command_line:
   - sensor:
       name: "BT Merge Statistics"
       unique_id: bt_merge_statistics
-      command: 'bash /config/packages/triangulation/bt_fingerprints_persistor.sh read statistics'
+      command: 'python3 -B /config/packages/triangulation/bt_fingerprints_persistor.py read statistics'
       json_attributes:
         - statistics
       value_template: "{% if value_json.statistics %}{{ value_json.statistics | length }}{% else %}0{% endif %}"
@@ -1956,7 +1959,6 @@ script:
         example: "0"
     sequence:
       - variables:
-          current_stats: "{{ state_attr('sensor.bt_merge_statistics', 'statistics') or [] }}"
           raw_scan: "{{ state_attr('sensor.bt_latest_scan_full', 'devices') or [] }}"
           global_ignored: "{{ (state_attr('sensor.bt_ignored_beacons', 'ignored') or []) | map('upper') | list }}"
           current_fingerprints_raw: "{{ state_attr('sensor.bt_fingerprint_database_file', 'fingerprints') }}"
@@ -2001,55 +2003,20 @@ script:
       # It is written for whoever opens bt_statistics.json on disk or feeds it to an external tool, where
       # a bare `loc` is meaningless without the location list that produced it. Statistics are
       # regenerable by re-merging, which is why they are classified for a reader's benefit rather than
-      # guarded like the fingerprints.
-      - variables:
-          updated_statistics: |
-            {%- set ns = namespace(stat_list=[], found=false) -%}
-            {%- for entry in current_stats -%}
-              {%- if entry.loc | int == location_index | int -%}
-                {%- set ns.found = true -%}
-                {%- set ns2 = namespace(beacons={}) -%}
-                {%- for mac, readings in entry.beacons.items() -%}
-                  {%- set mac_upper = mac | upper -%}
-                  {%- if mac_upper in fp_mac_set -%}
-                    {%- if mac_upper in scan_map -%}
-                      {%- set new_readings = (readings + [[scan_map[mac_upper], ts]])[-50:] -%}
-                    {%- else -%}
-                      {%- set new_readings = (readings + [[none, ts]])[-50:] -%}
-                    {%- endif -%}
-                    {%- set ns2.beacons = ns2.beacons | combine({mac_upper: new_readings}) -%}
-                  {%- endif -%}
-                {%- endfor -%}
-                {%- for mac_upper, rssi in scan_map.items() -%}
-                  {%- if mac_upper not in entry.beacons and mac_upper in fp_mac_set -%}
-                    {%- set ns2.beacons = ns2.beacons | combine({mac_upper: [[rssi, ts]]}) -%}
-                  {%- endif -%}
-                {%- endfor -%}
-                {%- set stamp = entry.name if 'name' in entry
-                                else (locations[location_index | int] if location_index | int < locations | length else none) -%}
-                {%- set ns.stat_list = ns.stat_list + [{'loc': location_index | int, 'name': stamp, 'beacons': ns2.beacons}
-                                                       if stamp else {'loc': location_index | int, 'beacons': ns2.beacons}] -%}
-              {%- else -%}
-                {%- set ns.stat_list = ns.stat_list + [entry] -%}
-              {%- endif -%}
-            {%- endfor -%}
-            {%- if not ns.found -%}
-              {%- set ns2 = namespace(beacons={}) -%}
-              {%- for mac_upper, rssi in scan_map.items() -%}
-                {%- if mac_upper in fp_mac_set -%}
-                  {%- set ns2.beacons = ns2.beacons | combine({mac_upper: [[rssi, ts]]}) -%}
-                {%- endif -%}
-              {%- endfor -%}
-              {%- set stamp = locations[location_index | int] if location_index | int < locations | length else none -%}
-              {%- set ns.stat_list = ns.stat_list + [{'loc': location_index | int, 'name': stamp, 'beacons': ns2.beacons}
-                                                     if stamp else {'loc': location_index | int, 'beacons': ns2.beacons}] -%}
-            {%- endif -%}
-            {{ {'statistics': ns.stat_list} }}
-
+      # guarded like the fingerprints. The persistor keeps an entry's existing name and uses this one
+      # only for a location it has no history for yet.
+      #
+      # Only this scan is sent; the persistor appends it to the history it reads from the file.
       - action: script.bt_persist_write
         data:
           data_type: statistics
-          json_content: "{{ updated_statistics }}"
+          append: true
+          json_content:
+            loc: "{{ location_index | int }}"
+            name: "{{ locations[location_index | int] if location_index | int < locations | length else none }}"
+            ts: "{{ ts }}"
+            scan: "{{ scan_map }}"
+            keep: "{{ fp_mac_set }}"
         response_variable: write_result
 
       - if: "{{ not (write_result.ok | default(true)) }}"
@@ -2513,7 +2480,10 @@ script:
         description: "Which file to write: fingerprints, ignored or statistics"
         example: "fingerprints"
       json_content:
-        description: "Complete document for that file"
+        description: "Complete document for that file, or with append one scan for one location"
+      append:
+        description: "Statistics only: json_content is {loc, name, ts, scan, keep} and the persistor appends it to the history in the file, so the service data stays one scan instead of the whole document."
+        example: "true"
       allow_shrink:
         description: "Set only when removing entries is the intent. The persistor refuses a write holding fewer entries than the file already does without it."
         example: "true"
@@ -2536,6 +2506,7 @@ script:
         data:
           json_content: "{{ json_content }}"
           allow_shrink: "{{ allow_shrink | default(false) | bool(false) }}"
+          append: "{{ append | default(false) | bool(false) }}"
         response_variable: shell_result
 
       - if: "{{ shell_result.returncode != 0 }}"

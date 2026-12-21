@@ -15,6 +15,7 @@ disabled_bg: &disabled_bg rgba(200,200,200,0.1)               # Disabled/exclude
 disabled_fg: &disabled_fg '#b0b0b0'                           # Disabled/excluded text
 secondary_text: &secondary_text '#424242'                     # Secondary/hint text
 primary_text_fg: &primary_text_fg '#000000'                   # Primary text/headers
+header_bg: &header_bg rgba(0,0,0,0.1)                         # Section header bar (grey)
 #
 # TYPOGRAPHY (defined inline - YAML anchors for lists cause unpacking issues):
 #   Title/Header: 14px, 600 weight
@@ -49,10 +50,6 @@ decluttering_templates:
     card:
       type: custom:button-card
       entity: '[[entity]]'
-      triggers_update:
-        - '[[entity]]'
-        - input_text.musiccast_active_scenario
-        - sensor.musiccast_scenarios
       variables:
         active_fg: *active_fg
         idle_fg: *idle_fg
@@ -102,6 +99,13 @@ decluttering_templates:
         player_isActive: |
           [[[
             return variables.player_isMaster || variables.player_isLinked;
+          ]]]
+        # True when the network scan found an IP for this player. A second zone shares
+        # its parent's IP and has none of its own, so it cannot be restarted.
+        player_hasIp: |
+          [[[
+            const ips = states['sensor.musiccast_player_ips']?.attributes?.by_entity || {};
+            return !!ips[entity.entity_id.split('.')[1]];
           ]]]
       styles:
         card:
@@ -153,8 +157,8 @@ decluttering_templates:
                 - border: none
                 - padding: 0
               grid:
-                - grid-template-areas: '"mute slider volume"'
-                - grid-template-columns: 35px 1fr 35px
+                - grid-template-areas: '"mute slider volume restart"'
+                - grid-template-columns: 35px 1fr 35px 30px
                 - column-gap: 5px
                 - align-items: center
             custom_fields:
@@ -202,6 +206,32 @@ decluttering_templates:
                   const volStr = vol === undefined || vol === null ? '—' : Math.round(vol * 100) + '%';
                   return `<div style="text-align: center; font-size: 11px; font-weight: 600; color: #000000; padding: 0 5px;">${volStr}</div>`;
                 ]]]
+              restart:
+                card:
+                  type: custom:button-card
+                  entity: '[[entity]]'
+                  icon: mdi:restart
+                  name: Starta om
+                  show_name: false
+                  # Greyed and ignoring taps when the player has no IP (player_hasIp)
+                  styles:
+                    card:
+                      - width: 30px
+                      - height: 30px
+                      - background: none
+                      - box-shadow: none
+                      - border: none
+                    icon:
+                      - width: 18px
+                      - color: '[[[ return variables.player_hasIp ? variables.idle_fg : variables.disabled_fg ]]]'
+                  # action 'none' also skips the confirmation
+                  tap_action:
+                    action: '[[[ return variables.player_hasIp ? "perform-action" : "none" ]]]'
+                    perform_action: script.musiccast_restart_player
+                    data:
+                      entity_id: '[[entity]]'
+                    confirmation:
+                      text: '[[[ return `Starta om ${entity.attributes.friendly_name}?` ]]]'
 
       # Single tap: Toggle link/unlink this player to the active scenario master
       tap_action:
@@ -301,6 +331,56 @@ decluttering_templates:
             --ripple-color: transparent !important;
           }
 
+  # Library section on Now Playing: heading (tap browses, hold saves) plus one row per
+  # library entry whose key starts with [[prefix]]. Headers shown even with no rows of
+  # their type. Rows sorted by label; the entity is the active-source helper so the
+  # highlight redraws in place, and the list is rebuilt only when the library sensor
+  # changes.
+  # ------------------------------------------------------
+  library_section:
+    card:
+      type: conditional
+      conditions:
+        - entity: input_text.musiccast_active_scenario
+          state_not: ""
+      card:
+        type: vertical-stack
+        cards:
+          - type: custom:button-card
+            template: section_header
+            name: '[[name]]'
+            tap_action:
+              action: fire-dom-event
+              browser_mod:
+                service: '[[browse]]'
+                data:
+                  browser_id: THIS
+            hold_action:
+              action: fire-dom-event
+              browser_mod:
+                service: '[[save]]'
+                data:
+                  browser_id: THIS
+          - type: custom:auto-entities
+            card_mod:
+              style: |
+                :host { --grid-card-gap: 4px; }
+            card:
+              type: grid
+              columns: 1
+              square: false
+            card_param: cards
+            show_empty: false
+            filter:
+              template: >
+                {% set ns = namespace(cards=[]) %}
+                {% for row in (state_attr('sensor.musiccast_library', 'items') or []) | sort(attribute='label') if row.key.startswith('[[prefix]]') %}
+                  {% set ns.cards = ns.cards + [{'type': 'custom:button-card', 'template': 'library_button_template',
+                      'entity': 'input_text.musiccast_active_source',
+                      'variables': {'key': row.key, 'label': row.label}}] %}
+                {% endfor %}
+                {{ ns.cards | to_json }}
+
 # ------------------------------------------------------
 # BUTTON CARD TEMPLATES
 # ------------------------------------------------------
@@ -329,10 +409,6 @@ button_card_templates:
     #          Neutral Grey text/icons (inactive) + Primary Blue (active)
     #          Button/Card typography (12px/500 weight)
     #          Shows master player name as small subtitle
-    triggers_update:
-      - input_text.musiccast_active_scenario
-      - sensor.musiccast_randomization_locks
-
     variables:
       lock_icon: *lock_icon
       active_fg: *active_fg
@@ -461,10 +537,6 @@ button_card_templates:
   # Variables: scenario_id, scenario_name, scenario_icon (all passed directly from auto-entities)
   # -------------------------------------------------------
   admin_scenario_button:
-    triggers_update:
-      - input_text.musiccast_active_scenario
-      - sensor.musiccast_scenarios_labels
-
     variables:
       active_fg: *active_fg
       active_bg: *active_bg
@@ -544,20 +616,47 @@ button_card_templates:
         - text-align: center
         - line-height: 1
 
-    tap_action:
+    # Scenario editor popup, shared with the "New scenario" button (scenario_id empty there).
+    # The form values reach the Save action as name / icon / master.
+    tap_action: &scenario_editor_popup
       action: perform-action
-      perform_action: script.musiccast_scenario_editor_open
+      perform_action: browser_mod.popup
       data:
         browser_id: '[[[ return window.browser_mod.browserID; ]]]'
-        scenario_id: '[[[ return variables.scenario_id; ]]]'
-        current_name: '[[[ return variables.scenario_name; ]]]'
-        current_icon: '[[[ return variables.scenario_icon; ]]]'
-        current_master: |
-          [[[
-            const sc = states['sensor.musiccast_scenarios']?.attributes?.scenarios || {};
-            const masterEntityId = sc[variables.scenario_id]?.master || '';
-            return states[masterEntityId]?.attributes?.friendly_name || '';
-          ]]]
+        title: '[[[ return variables.scenario_id ? "Edit scenario" : "New scenario"; ]]]'
+        content:
+          - name: name
+            label: Name
+            default: '[[[ return variables.scenario_name || ""; ]]]'
+            selector:
+              text: {}
+          - name: icon
+            label: Icon
+            default: '[[[ return variables.scenario_icon || "mdi:music"; ]]]'
+            selector:
+              icon: {}
+          - name: master
+            label: Master
+            default: |
+              [[[
+                const sc = states['sensor.musiccast_scenarios']?.attributes?.scenarios || {};
+                const masterEntityId = sc[variables.scenario_id]?.master || '';
+                return states[masterEntityId]?.attributes?.friendly_name || '';
+              ]]]
+            selector:
+              select:
+                options: |
+                  [[[
+                    const ids = states['group.musiccast_players']?.attributes?.entity_id || [];
+                    return ids.map(id => states[id]?.attributes?.friendly_name).filter(n => n);
+                  ]]]
+        right_button: Save
+        right_button_action:
+          service: script.musiccast_scenario_editor_save
+          data:
+            browser_id: '[[[ return window.browser_mod.browserID; ]]]'
+            scenario_id: '[[[ return variables.scenario_id || ""; ]]]'
+        left_button: Cancel
       haptic: light
 
     double_tap_action:
@@ -580,11 +679,6 @@ button_card_templates:
   # preset button
   # ------------------------------------------------------
   preset_button_template:
-    triggers_update:
-      - input_text.musiccast_active_source_caption
-      - input_text.musiccast_presets_state
-      - sensor.musiccast_media_player_presets
-      - input_text.musiccast_active_scenario
     variables:
       index: 0 # Overridden by each button
       # Color constants from style anchors (used in JavaScript)
@@ -611,16 +705,10 @@ button_card_templates:
           const presets = (states['sensor.musiccast_media_player_presets']?.attributes?.presets || {})[masterEntity] || [];
           return presets.find(p => p.num === variables.index)?.text || '';
         ]]]
-      preset_input: |
-        [[[
-          const masterEntity = (states['sensor.musiccast_scenarios']?.attributes?.scenarios || {})[variables.active_scenario]?.master || '';
-          const presets = (states['sensor.musiccast_media_player_presets']?.attributes?.presets || {})[masterEntity] || [];
-          return presets.find(p => p.num === variables.index)?.input || 'unknown';
-        ]]]
       preset_state: |
         [[[
-          const s = states['input_text.musiccast_presets_state']?.state || '{}';
-          return JSON.parse(s)[variables.index] || 'normal';
+          const all = states['sensor.musiccast_randomization_locks']?.attributes?.states || {};
+          return (all[variables.active_scenario] || {})['preset:' + variables.index] || 'normal';
         ]]]
       preset_is_duplicate: |
         [[[
@@ -630,6 +718,15 @@ button_card_templates:
           const thisText = presets.find(p => p.num === variables.index)?.text || '';
           if (!thisText) return false;
           return presets.filter(p => p.text === thisText).length > 1;
+        ]]]
+      # Matched on the key; on the caption only when the key is blank (a station
+      # picked in the MC app), so a library row with the same label does not match.
+      preset_is_active: |
+        [[[
+          const key = states['input_text.musiccast_active_source']?.state || '';
+          if (key && key !== 'unknown' && key !== 'unavailable') return key === 'preset:' + variables.index;
+          const caption = states['input_text.musiccast_active_source_caption']?.state || '';
+          return !!(variables.preset_text && caption && variables.preset_text === caption);
         ]]]
     show_icon: false
     layout: horizontal
@@ -642,17 +739,12 @@ button_card_templates:
         - background: |
             [[[
               if (variables.preset_state === variables.preset_excluded) return variables.disabled_bg;
-              const caption = states['input_text.musiccast_active_source_caption']?.state || '';
-              return (variables.preset_text && caption && variables.preset_text === caption) ? variables.active_bg : variables.idle_bg;
+              return variables.preset_is_active ? variables.active_bg : variables.idle_bg;
             ]]]
         - border: |
             [[[
               if (variables.preset_is_duplicate) return '1px solid ' + variables.duplicate_border;
               return (variables.preset_state === variables.preset_locked) ? '2px solid ' + variables.active_fg : '1px solid ' + variables.idle_border;
-            ]]]
-        - display: |
-            [[[
-              return (variables.preset_text !== '' && variables.preset_input !== 'unknown') ? 'flex' : 'none';
             ]]]
       name:
         - justify-self: start
@@ -661,8 +753,7 @@ button_card_templates:
         - color: |
             [[[
               if (variables.preset_state === variables.preset_excluded) return variables.disabled_fg;
-              const caption = states['input_text.musiccast_active_source_caption']?.state || '';
-              return (variables.preset_text && caption && variables.preset_text === caption) ? variables.active_fg : variables.idle_fg;
+              return variables.preset_is_active ? variables.active_fg : variables.idle_fg;
             ]]]
         - padding-left: 4px
         - line-height: 1
@@ -676,23 +767,296 @@ button_card_templates:
       ]]]
     tap_action:
       action: perform-action
-      perform_action: script.musiccast_play_preset_by_index
+      perform_action: script.musiccast_play_source
       data:
-        preset_index: "[[[ return variables.index ]]]"
+        key: "[[[ return 'preset:' + variables.index ]]]"
       haptic: light
     double_tap_action:
-      action: perform-action
-      perform_action: script.musiccast_toggle_excluded
-      data:
-        scenario: "[[[ return variables.active_scenario ]]]"
-        preset_num: "[[[ return variables.index ]]]"
-      haptic: light
-    hold_action:
       action: perform-action
       perform_action: script.musiccast_lock_favorite
       data:
         scenario: "[[[ return variables.active_scenario ]]]"
-        preset_num: "[[[ return variables.index ]]]"
+        key: "[[[ return 'preset:' + variables.index ]]]"
+      haptic: light
+    hold_action:
+      action: perform-action
+      perform_action: script.musiccast_toggle_excluded
+      data:
+        scenario: "[[[ return variables.active_scenario ]]]"
+        key: "[[[ return 'preset:' + variables.index ]]]"
+      haptic: heavy
+
+  # Section header bar — the Favorites and library section headings.
+  # Each card sets its own name; library headers also set tap/hold actions.
+  # ------------------------------------------------------
+  section_header:
+    show_icon: false
+    tap_action:
+      action: none
+    styles:
+      card:
+        - height: 28px
+        - padding: 0 10px
+        - border: none
+        - border-radius: 14px
+        - box-shadow: none
+        - background-color: *header_bg
+      name:
+        - font-size: 13px
+        - font-weight: 700
+        - justify-self: start
+
+  # Library row — one per sensor.musiccast_library item, generated by auto-entities.
+  #   tap → script.musiccast_play_source with the row's key
+  #   double-tap → lock/unlock for the active scenario
+  #   hold → exclude/include in randomization for the active scenario
+  # Looks like a favorite: excluded = excluded look and icon, locked = lock border and
+  # icon; highlighted while the key is
+  # input_text.musiccast_active_source.
+  # Variables: key, label (passed from auto-entities)
+  # ------------------------------------------------------
+  library_button_template:
+    variables:
+      active_bg: *active_bg
+      idle_bg: *idle_bg
+      active_fg: *active_fg
+      idle_fg: *idle_fg
+      idle_border: *idle_border
+      disabled_bg: *disabled_bg
+      disabled_fg: *disabled_fg
+      preset_locked: *preset_locked
+      preset_excluded: *preset_excluded
+      lock_icon: *lock_icon
+      excluded_icon: *excluded_icon
+      key: ''
+      label: ''
+      active_scenario: |
+        [[[ return states['input_text.musiccast_active_scenario']?.state || ''; ]]]
+      code: |
+        [[[
+          const all = states['sensor.musiccast_randomization_locks']?.attributes?.states || {};
+          return (all[variables.active_scenario] || {})[variables.key] || '';
+        ]]]
+      # A library row whose randomize is X is out unless this scenario stores a code for it.
+      is_globally_excluded: &is_globally_excluded |
+        [[[
+          const items = states['sensor.musiccast_library']?.attributes?.items || [];
+          return items.some(i => i.key === variables.key && i.randomize === variables.preset_excluded);
+        ]]]
+      is_out: |
+        [[[ return variables.code === variables.preset_excluded || (variables.code === '' && variables.is_globally_excluded); ]]]
+      is_active: |
+        [[[ return (states['input_text.musiccast_active_source']?.state || '') === variables.key; ]]]
+    show_icon: false
+    layout: horizontal
+    name: |
+      [[[
+        let suffix = '';
+        if (variables.code === variables.preset_locked) suffix = ' ' + variables.lock_icon;
+        else if (variables.is_out) suffix = ' ' + variables.excluded_icon;
+        return variables.label + suffix;
+      ]]]
+    styles:
+      card:
+        - height: 24px
+        - padding: 0 6px
+        - margin: 0
+        - border-radius: 4px
+        - background: |
+            [[[
+              if (variables.is_out) return variables.disabled_bg;
+              return variables.is_active ? variables.active_bg : variables.idle_bg;
+            ]]]
+        - border: |
+            [[[
+              return (variables.code === variables.preset_locked) ? '2px solid ' + variables.active_fg : '1px solid ' + variables.idle_border;
+            ]]]
+      name:
+        - justify-self: start
+        - font-size: 11px
+        - font-weight: 500
+        - color: |
+            [[[
+              if (variables.is_out) return variables.disabled_fg;
+              return variables.is_active ? variables.active_fg : variables.idle_fg;
+            ]]]
+        - padding-left: 4px
+        - line-height: 1
+    tap_action:
+      action: perform-action
+      perform_action: script.musiccast_play_source
+      data:
+        key: "[[[ return variables.key ]]]"
+      haptic: light
+    double_tap_action:
+      action: perform-action
+      perform_action: script.musiccast_lock_favorite
+      data:
+        scenario: "[[[ return variables.active_scenario ]]]"
+        key: "[[[ return variables.key ]]]"
+      haptic: light
+    hold_action:
+      action: perform-action
+      perform_action: script.musiccast_toggle_excluded
+      data:
+        scenario: "[[[ return variables.active_scenario ]]]"
+        key: "[[[ return variables.key ]]]"
+      haptic: heavy
+
+  # Library admin row (Library view) — one per sensor.musiccast_library item.
+  #   tap -> rename popup, prefilled with the current label
+  #   double-tap -> toggle randomize: X (out of every scenario unless it includes the row,
+  #                excluded look and icon) or blank
+  #   hold -> remove from the library (and every scenario's marks), after a confirmation
+  # Variables: key, label (passed from auto-entities)
+  # ------------------------------------------------------
+  library_admin_row_template:
+    variables:
+      key: ''
+      label: ''
+      idle_bg: *idle_bg
+      idle_fg: *idle_fg
+      disabled_bg: *disabled_bg
+      disabled_fg: *disabled_fg
+      preset_excluded: *preset_excluded
+      excluded_icon: *excluded_icon
+      is_globally_excluded: *is_globally_excluded
+    show_icon: false
+    layout: horizontal
+    name: '[[[ return variables.is_globally_excluded ? variables.label + " " + variables.excluded_icon : variables.label; ]]]'
+    styles:
+      card:
+        - height: 24px
+        - padding: 0 6px
+        - margin: 0
+        - border-radius: 4px
+        - background: '[[[ return variables.is_globally_excluded ? variables.disabled_bg : variables.idle_bg; ]]]'
+        - border: 1px solid *idle_border
+      name:
+        - justify-self: start
+        - font-size: 11px
+        - font-weight: 500
+        - color: '[[[ return variables.is_globally_excluded ? variables.disabled_fg : variables.idle_fg; ]]]'
+        - padding-left: 4px
+        - line-height: 1
+    # The popup's form value arrives in the Save action's data as `label`, next to the
+    # op and key given here.
+    tap_action:
+      action: perform-action
+      perform_action: browser_mod.popup
+      data:
+        browser_id: '[[[ return window.browser_mod.browserID; ]]]'
+        title: Rename
+        content:
+          - name: label
+            label: Name
+            default: '[[[ return variables.label; ]]]'
+            selector:
+              text: {}
+        right_button: Save
+        right_button_action:
+          service: script.musiccast_library_write
+          data:
+            op: set_label
+            key: '[[[ return variables.key; ]]]'
+        left_button: Cancel
+      haptic: light
+    double_tap_action:
+      action: perform-action
+      perform_action: script.musiccast_library_write
+      data:
+        op: set_randomize
+        key: '[[[ return variables.key; ]]]'
+        randomize: '[[[ return variables.is_globally_excluded ? "" : variables.preset_excluded; ]]]'
+      haptic: light
+    hold_action:
+      action: perform-action
+      perform_action: script.musiccast_library_write
+      data:
+        op: remove
+        key: '[[[ return variables.key; ]]]'
+      confirmation:
+        text: '[[[ return `Delete "${variables.label}" from the library?`; ]]]'
+      haptic: heavy
+
+  # Spotify account row (Settings) — one per sensor.musiccast_spotify_accounts mapping.
+  # The default account's row (the file's first mapping) is drawn like the active scenario.
+  #   tap → change popup, the current account preselected
+  #   double-tap → make this row's account the default
+  #   hold → remove the mapping (the person falls back to the default account), after a confirmation
+  # Variables: person, person_name, account (passed from auto-entities)
+  # ------------------------------------------------------
+  spotify_account_row_template:
+    triggers_update:
+      - sensor.musiccast_spotify_accounts
+    variables:
+      person: ''
+      person_name: ''
+      account: ''
+      is_default: "[[[ return states['sensor.musiccast_spotify_accounts']?.attributes?.default_person === variables.person; ]]]"
+      active_bg: *active_bg
+      active_fg: *active_fg
+      idle_bg: *idle_bg
+      idle_fg: *idle_fg
+      idle_border: *idle_border
+    show_icon: false
+    layout: horizontal
+    name: '[[[ return `${variables.person_name.split(" ")[0]}: ${states[variables.account]?.attributes?.friendly_name || variables.account}`; ]]]'
+    styles:
+      card:
+        - height: 24px
+        - padding: 0 6px
+        - margin: 0
+        - border-radius: 4px
+        - background: '[[[ return variables.is_default ? variables.active_bg : variables.idle_bg; ]]]'
+        - border: "[[[ return variables.is_default ? '2px solid ' + variables.active_fg : '1px solid ' + variables.idle_border; ]]]"
+      name:
+        - justify-self: start
+        - font-size: 11px
+        - font-weight: 500
+        - color: '[[[ return variables.is_default ? variables.active_fg : variables.idle_fg; ]]]'
+        - padding-left: 4px
+        - line-height: 1
+    # The popup's form value arrives in the Save action's data as `account`, next to the
+    # op and person given here.
+    tap_action:
+      action: perform-action
+      perform_action: browser_mod.popup
+      data:
+        browser_id: '[[[ return window.browser_mod.browserID; ]]]'
+        title: '[[[ return variables.person_name; ]]]'
+        content:
+          - name: account
+            label: Account
+            default: '[[[ return variables.account; ]]]'
+            selector:
+              select:
+                mode: dropdown
+                options: >-
+                  [[[ return Object.values(hass.entities).filter(e => e.platform === 'spotify' && e.entity_id.startsWith('media_player.')).map(e => ({value: e.entity_id, label: states[e.entity_id]?.attributes?.friendly_name || e.entity_id})); ]]]
+        right_button: Save
+        right_button_action:
+          service: script.musiccast_write_spotify_accounts
+          data:
+            op: set
+            person: '[[[ return variables.person; ]]]'
+        left_button: Cancel
+      haptic: light
+    double_tap_action:
+      action: perform-action
+      perform_action: script.musiccast_write_spotify_accounts
+      data:
+        op: set_default
+        person: '[[[ return variables.person; ]]]'
+      haptic: light
+    hold_action:
+      action: perform-action
+      perform_action: script.musiccast_write_spotify_accounts
+      data:
+        op: remove
+        person: '[[[ return variables.person; ]]]'
+      confirmation:
+        text: '[[[ return `Remove the account mapping for ${variables.person_name}?`; ]]]'
       haptic: heavy
 
 # ------------------------------------------------------
@@ -710,12 +1074,6 @@ views:
       - type: vertical-stack
         cards:
           - type: custom:button-card
-            triggers_update:
-              - input_text.musiccast_active_scenario
-              - input_text.musiccast_active_source_caption
-              - input_text.musiccast_active_source_uri
-              - group.musiccast_players
-
             variables:
               # Compute player power state once (DRY principle)
               players_on_count: |
@@ -750,7 +1108,7 @@ views:
                 }
 
                 const caption = states['input_text.musiccast_active_source_caption']?.state || '';
-                const uri = states['input_text.musiccast_active_source_uri']?.state || '';
+                const key = states['input_text.musiccast_active_source']?.state || '';
                 const sc = states['sensor.musiccast_scenarios']?.attributes?.scenarios || {};
                 const masterEntityId = sc[activeScenario]?.master;
 
@@ -762,17 +1120,22 @@ views:
                   }
                 }
 
-                // Determine source icon and text
-                let sourceIcon = '🎵'; // Spotify Playlist default
-                let sourceText = 'Spotify Playlist';
-                if (uri.includes('net_radio')) {
-                  sourceIcon = '📻';
-                  sourceText = 'Net Radio';
+                // Source input: a preset key reads its slot's input from the preset
+                // list, which is right the moment the caption is written. Without a
+                // key (a station picked in the MC app) the master's live input is
+                // used — the device has already reported it by then.
+                let input = '';
+                if (key.startsWith('preset:')) {
+                  const num = parseInt(key.slice(7), 10);
+                  const presets = states['sensor.musiccast_media_player_presets']?.attributes?.presets?.[masterEntityId] || [];
+                  input = presets.find(p => p.num === num)?.input || '';
+                } else {
+                  input = states[masterEntityId]?.attributes?.source || '';
                 }
-                else if (uri.includes('spotify:artist')) {
-                  sourceIcon = '👤';
-                  sourceText = 'Spotify Artist';
-                }
+                // Preset inputs are snake_case (net_radio), live ones are titled (Net Radio)
+                const inputName = input.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+                const sourceIcon = inputName === 'Net Radio' ? '📻' : '🎵';
+                const sourceText = inputName || 'Spotify Playlist';
 
                 // Build two-line label
                 if (!caption) {
@@ -846,7 +1209,7 @@ views:
                   'entity': 'input_text.musiccast_active_scenario', 'icon': data.icon,
                   'variables': {'scenario': data.name, 'scenario_id': sc_id}}] %}
             {% endfor %}
-            {{ ns.cards | tojson }}
+            {{ ns.cards | to_json }}
 
       # --- NOW PLAYING ---
       - type: custom:config-template-card
@@ -856,6 +1219,8 @@ views:
           type: custom:mini-media-player
           entity: ${states['sensor.musiccast_scenario_now_playing'].attributes.master || states['group.musiccast_players']?.attributes?.entity_id?.[0]}
           artwork: material
+          speaker_group:
+            platform: media_player
           hide:
             power: true
             source: true
@@ -882,175 +1247,69 @@ views:
           type: vertical-stack
           spacing: 4
           cards:
-            # Preset buttons in compact grid
-            - type: grid
-              columns: 1
-              square: false
+            - type: custom:button-card
+              template: section_header
+              name: |
+                [[[
+                  const m = states['sensor.musiccast_scenario_now_playing']?.attributes?.master;
+                  const n = m && states[m] ? states[m].attributes.friendly_name : '';
+                  return n ? `⭐ Favorites on ${n}` : '⭐ Favorites';
+                ]]]
+              triggers_update:
+                - sensor.musiccast_scenario_now_playing
+            # One row per filled slot on the active scenario's master. The output
+            # depends only on the master and its slots, so rows are recreated on a
+            # scenario or favorites change; highlight and marks redraw in place.
+            # card_mod inside `card:` does not reach the generated grid; the grid
+            # card's gap variable is set here and inherited instead.
+            - type: custom:auto-entities
               card_mod:
-                style:
-                  grid:
-                    gap: 4px
-              cards:
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 1
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 2
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 3
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 4
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 5
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 6
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 7
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 8
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 9
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 10
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 11
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 12
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 13
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 14
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 15
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 16
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 17
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 18
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 19
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 20
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 21
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 22
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 23
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 24
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 25
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 26
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 27
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 28
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 29
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 30
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 31
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 32
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 33
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 34
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 35
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 36
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 37
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 38
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 39
-                - type: custom:button-card
-                  template: preset_button_template
-                  variables:
-                    index: 40
+                style: |
+                  :host { --grid-card-gap: 4px; }
+              card:
+                type: grid
+                columns: 1
+                square: false
+              card_param: cards
+              show_empty: false
+              filter:
+                template: >
+                  {% set scenario = states('input_text.musiccast_active_scenario') %}
+                  {% set master = (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') %}
+                  {% set ns = namespace(cards=[]) %}
+                  {% for p in ((state_attr('sensor.musiccast_media_player_presets', 'presets') or {}).get(master, [])) | sort(attribute='num') %}
+                    {% if (p.text or '') != '' and (p.input or 'unknown') != 'unknown' %}
+                      {% set ns.cards = ns.cards + [{'type': 'custom:button-card', 'template': 'preset_button_template',
+                          'entity': 'input_text.musiccast_active_source_caption',
+                          'variables': {'index': p.num}}] %}
+                    {% endif %}
+                  {% endfor %}
+                  {{ ns.cards | to_json }}
+
+      # --- LIBRARY, one section per source type ---
+      - type: custom:decluttering-card
+        template: library_section
+        variables:
+          - name: 🟢 Spotify
+          - prefix: 'spotify:'
+          - browse: script.musiccast_browse_spotify
+          - save: script.musiccast_save_spotify
+
+      - type: custom:decluttering-card
+        template: library_section
+        variables:
+          - name: 📁 Server
+          - prefix: 'server:'
+          - browse: script.musiccast_browse_server
+          - save: script.musiccast_save_server
+
+      - type: custom:decluttering-card
+        template: library_section
+        variables:
+          - name: 📻 Net Radio
+          - prefix: 'netradio:'
+          - browse: script.musiccast_browse_netradio
+          - save: script.musiccast_save_netradio
 
 
   # ------------------------------------------------------
@@ -1087,6 +1346,82 @@ views:
                 
 
   # ------------------------------------------------------
+  # VIEW 2b: LIBRARY ADMIN
+  # ------------------------------------------------------
+  # Every library source, grouped by type and sorted by label: tap to rename, double-tap
+  # to toggle randomize, hold to delete. Shown whatever the active scenario, unlike the Now Playing rows.
+  - title: Library
+    icon: mdi:playlist-music
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: custom:button-card
+            name: Library
+            icon: mdi:playlist-music
+            show_label: true
+            label: |
+              [[[
+                return "Saved external sources, playable from every scenario<br>Row: tap=rename, double-tap=don't randomize, hold=delete";
+              ]]]
+            tap_action:
+              action: none
+            styles:
+              card:
+                - height: 90px
+                - padding: 12px
+                - border-radius: 6px
+                - background-color: *idle_bg
+                - border: 1px solid *idle_border
+                - box-shadow: none
+              grid:
+                - grid-template-areas: '"i n" "i l"'
+                - grid-template-columns: 50px 1fr
+                - grid-template-rows: auto 1fr
+                - align-items: start
+                - row-gap: 4px
+              icon:
+                - width: *icon_large
+                - color: *primary_text_fg
+              name:
+                - font-size: 12px
+                - font-weight: 500
+                - color: *primary_text_fg
+                - justify-self: start
+              label:
+                - font-size: 11px
+                - font-weight: 400
+                - color: *secondary_text
+                - justify-self: start
+                - text-align: left
+                - line-height: 1.3
+          - type: custom:auto-entities
+            card_mod:
+              style: |
+                :host { --grid-card-gap: 4px; }
+            card:
+              type: grid
+              columns: 1
+              square: false
+            card_param: cards
+            show_empty: false
+            filter:
+              template: >
+                {% set items = state_attr('sensor.musiccast_library', 'items') or [] %}
+                {% set ns = namespace(cards=[]) %}
+                {% for type, heading in [('spotify:', '🟢 Spotify'), ('server:', '📁 Server'), ('netradio:', '📻 Net Radio')] %}
+                  {% set rows = items | selectattr('key', 'match', type) | sort(attribute='label') | list %}
+                  {% if rows %}
+                    {% set ns.cards = ns.cards + [{'type': 'markdown', 'content': '**' ~ heading ~ '**',
+                        'card_mod': {'style': 'ha-card { background: none; box-shadow: none; border: none; } ha-markdown { padding: 4px 6px 0 !important; }'}}] %}
+                    {% for row in rows %}
+                      {% set ns.cards = ns.cards + [{'type': 'custom:button-card', 'template': 'library_admin_row_template',
+                          'variables': {'key': row.key, 'label': row.label}}] %}
+                    {% endfor %}
+                  {% endif %}
+                {% endfor %}
+                {{ ns.cards | to_json }}
+
+  # ------------------------------------------------------
   # VIEW 3: SETTINGS - STABILITY, SCENARIOS, PLAYERS, PRESETS
   # ------------------------------------------------------
   - title: Settings
@@ -1105,7 +1440,7 @@ views:
             show_label: true
             label: |
               [[[
-                return 'Keep a scenario intact and predictable: rejoin dropped<br>players, cap volumes, give players time to catch up<br><b>Hold to reset every setting below to its default</b>';
+                return 'Keep a scenario intact and predictable: rejoin dropped<br>players, cap volumes, give players and sources time to catch up<br><b>Hold to reset every setting below to its default</b>';
               ]]]
             tap_action:
               action: none
@@ -1152,14 +1487,16 @@ views:
           # scenario does every time you start one is more use at a glance than what
           # happens only when something breaks. The two titles are also what let their rows
           # drop qualifying words — "Recheck after" is unambiguous under Recovery, and
-          # "Settle between steps" under Timings & Limits.
+          # "Settle between steps" under Scenarios.
           #
           # Unaffected by Auto-recover: these govern how scenarios are built and how loud
-          # they get, so none of them dims.
+          # they get and how playlists start, so none of them dims.
           - type: entities
-            title: Timings & Limits
+            title: Scenarios
             show_header_toggle: false
-            # Same group-label styling as the Recovery card below.
+            # Same group-label styling as the Recovery card below. With shuffle off, the
+            # skip row is dimmed and made unclickable: it does nothing without shuffle.
+            # ⚠️ Positional: it dims the tenth row, so it tracks the order below.
             card_mod:
               style: |
                 .card-header {
@@ -1168,6 +1505,12 @@ views:
                   color: var(--secondary-text-color);
                   padding: 12px 16px 0px;
                 }
+                {% if is_state('input_boolean.musiccast_shuffle', 'off') %}
+                  #states > *:nth-child(10) {
+                    opacity: 0.4;
+                    pointer-events: none;
+                  }
+                {% endif %}
             entities:
               - entity: input_number.musiccast_device_settle
                 name: Settle between steps
@@ -1185,6 +1528,10 @@ views:
                 name: Report offline player after
               - entity: input_number.musiccast_max_volume
                 name: Max volume
+              - entity: input_boolean.musiccast_shuffle
+                name: Shuffle playlists
+              - entity: input_boolean.musiccast_shuffle_skip
+                name: Start at a random track
               - entity: input_boolean.musiccast_debug
                 name: Debug logging
 
@@ -1207,7 +1554,7 @@ views:
                 /* A group label inside the Stability block, not a heading over it — the
                    block's own header card carries the title, and a default card header
                    renders larger than that and inverts the hierarchy. Repeated on the
-                   Timings & Limits card: card-mod styles are strings, so there is nothing
+                   Scenarios card: card-mod styles are strings, so there is nothing
                    to share them through. */
                 .card-header {
                   font-size: 13px;
@@ -1240,18 +1587,25 @@ views:
           # Reports on recovery, so it sits with it and dims with it: the failure counts
           # belong to a mechanism that is not running when Auto-recover is off, and are
           # frozen rather than current. Dimmed rather than hidden — the last scenario and
-          # favorite stay true, and a count frozen mid-climb is worth seeing.
+          # source stay true, and a count frozen mid-climb is worth seeing.
           - type: markdown
             content: |
               {%- set last = states('input_text.musiccast_last_scenario') %}
               {%- set raw = states('input_text.musiccast_recovery_attempts') %}
               {%- set d = raw | from_json if raw not in ['', 'unknown', 'unavailable'] else {} %}
               {%- set cap = states('input_text.musiccast_last_caption') %}
-              {%- set uri = states('input_text.musiccast_last_uri') %}
-              {%- set kind = (uri.split('://')[0] | replace('_', ' ') | title) if '://' in uri else '' %}
+              {%- set key = states('input_text.musiccast_last_source') %}
+              {%- set master = (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(last, {}).get('master', '') %}
+              {%- set presets = (state_attr('sensor.musiccast_media_player_presets', 'presets') or {}).get(master, []) %}
+              {%- set num = key[7:] | int(0) if key.startswith('preset:') else 0 %}
+              {%- set input = (presets | selectattr('num', 'eq', num) | first | default({})).get('input', '') %}
+              {#- A favorite is named by its input, a library source by its key's type. #}
+              {%- set type = key.split(':')[0] if ':' in key else '' %}
+              {%- set kind = (input | replace('_', ' ') | title) if type == 'preset'
+                             else {'netradio': 'Net Radio'}.get(type, type | title) %}
               {%- set suffix = ' — ' ~ kind if kind else '' %}
               - Last scenario: {{ last if last not in ['', 'unknown', 'unavailable'] else '—' }}
-              - Last favorite: {{ (cap ~ suffix) if cap not in ['', 'unknown', 'unavailable'] else '—' }}
+              - Last source: {{ (cap ~ suffix) if cap not in ['', 'unknown', 'unavailable'] else '—' }}
               - Failed recoveries: {{ d.values() | sum }}
             card_mod:
               style: |
@@ -1308,16 +1662,7 @@ views:
             - justify-self: start
             - text-align: left
             - line-height: 1.3
-        tap_action:
-          action: perform-action
-          perform_action: script.musiccast_scenario_editor_open
-          data:
-            browser_id: '[[[ return window.browser_mod.browserID; ]]]'
-            scenario_id: ''
-            current_name: ''
-            current_icon: 'mdi:music'
-            current_master: ''
-          haptic: light
+        tap_action: *scenario_editor_popup
 
       - type: custom:auto-entities
         card:
@@ -1335,7 +1680,7 @@ views:
                   'entity': 'input_text.musiccast_active_scenario', 'icon': data.icon,
                   'variables': {'scenario_id': sc_id, 'scenario_name': data.name, 'scenario_icon': data.icon}}] %}
             {% endfor %}
-            {{ ns.cards | tojson }}
+            {{ ns.cards | to_json }}
 
       # --- MEDIA PLAYERS (stacked so the header, player grid and preset list
       # stay together; masonry would otherwise scatter the short cards) ---
@@ -1519,10 +1864,6 @@ views:
             show_state: false
             tap_action:
               action: none
-            triggers_update:
-              - sensor.musiccast_media_player_presets
-              - sensor.musiccast_preset_players
-              - sensor.musiccast_entities
             variables:
               duplicate_border: *duplicate_border
               duplicate_icon: *duplicate_icon
@@ -1614,6 +1955,114 @@ views:
                   - font-size: 14px
                   - justify-self: start
                   - width: 100%
+
+      # --- LIBRARY ---
+      - type: entities
+        title: Library
+        show_header_toggle: false
+        # Same group-label styling as the Scenarios and Recovery cards.
+        card_mod:
+          style: |
+            .card-header {
+              font-size: 13px;
+              font-weight: 600;
+              color: var(--secondary-text-color);
+              padding: 12px 16px 0px;
+            }
+        entities:
+          - entity: input_text.musiccast_server_browse_root
+            name: Server browse root
+
+      # --- SPOTIFY ACCOUNTS ---
+      - type: vertical-stack
+        cards:
+          - type: custom:button-card
+            name: Spotify accounts
+            icon: mdi:spotify
+            show_label: true
+            label: |
+              [[[
+                return 'Tap to map a person to an account<br>Mapping: tap=change, double-tap=default, hold=remove';
+              ]]]
+            styles:
+              card:
+                - height: 90px
+                - padding: 12px
+                - border-radius: 6px
+                - background-color: *idle_bg
+                - border: 1px solid *idle_border
+                - box-shadow: none
+              grid:
+                - grid-template-areas: '"i n" "i l"'
+                - grid-template-columns: 50px 1fr
+                - grid-template-rows: auto 1fr
+                - align-items: start
+                - row-gap: 4px
+              icon:
+                - width: *icon_large
+                - color: *primary_text_fg
+              name:
+                - font-size: 12px
+                - font-weight: 500
+                - color: *primary_text_fg
+                - justify-self: start
+              label:
+                - font-size: 11px
+                - font-weight: 400
+                - color: *secondary_text
+                - justify-self: start
+                - text-align: left
+                - line-height: 1.3
+            # The popup's form values arrive in the Save action's data as `person` and
+            # `account`, next to the op given here. People already mapped are not offered.
+            tap_action:
+              action: perform-action
+              perform_action: browser_mod.popup
+              data:
+                browser_id: '[[[ return window.browser_mod.browserID; ]]]'
+                title: Map a person to a Spotify account
+                content:
+                  - name: person
+                    label: Person
+                    selector:
+                      entity:
+                        filter:
+                          domain: person
+                        exclude_entities: >-
+                          [[[ return Object.keys(states['sensor.musiccast_spotify_accounts']?.attributes?.accounts || {}); ]]]
+                  - name: account
+                    label: Account
+                    selector:
+                      select:
+                        mode: dropdown
+                        options: >-
+                          [[[ return Object.values(hass.entities).filter(e => e.platform === 'spotify' && e.entity_id.startsWith('media_player.')).map(e => ({value: e.entity_id, label: states[e.entity_id]?.attributes?.friendly_name || e.entity_id})); ]]]
+                right_button: Save
+                right_button_action:
+                  service: script.musiccast_write_spotify_accounts
+                  data:
+                    op: add
+                left_button: Cancel
+              haptic: light
+          - type: custom:auto-entities
+            card_mod:
+              style: |
+                :host { --grid-card-gap: 4px; }
+            card:
+              type: grid
+              columns: 1
+              square: false
+            card_param: cards
+            show_empty: false
+            filter:
+              template: >
+                {% set ns = namespace(cards=[]) %}
+                {% set accounts = state_attr('sensor.musiccast_spotify_accounts', 'accounts') or {} %}
+                {% for person, account in accounts | dictsort %}
+                  {% set ns.cards = ns.cards + [{'type': 'custom:button-card', 'template': 'spotify_account_row_template',
+                      'variables': {'person': person, 'person_name': state_attr(person, 'friendly_name') or person, 'account': account}}] %}
+                {% endfor %}
+                {{ ns.cards | to_json }}
 
   # ------------------------------------------------------
   # VIEW 4: DISCOVERY
@@ -1748,21 +2197,26 @@ views:
           - **Status:** Shows active scenario source and master player; otherwise number of powered-on players; "Select scenario" when idle.
 
           **Scenario buttons:**
-          - **Tap:** Activate/deactivate scenario with a random preset. If the scenario is still playing but a player dropped out and it shows no active scenario, tapping it restores the scenario instead — the dropped players rejoin and the current source keeps playing (no new preset).
-          - **Double-tap:** Pick a new random preset.
+          - **Tap:** Activate/deactivate scenario with a random source (a favorite or a library row). If the scenario is still playing but a player dropped out and it shows no active scenario, tapping it restores the scenario instead — the dropped players rejoin and the current source keeps playing (no new pick).
+          - **Double-tap:** Pick a new random source.
           - **Hold:** Save current volume configuration.
           - **Blue background:** Active scenario (playing now).
           - **Grey background:** Inactive scenario.
           - **🔒 icon:** A preset is locked — it always plays when this scenario starts.
 
-          **Presets (favorites):**
-          - **Tap:** Play preset immediately.
-          - **Double-tap:** Exclude preset from random playback.
-          - **Hold:** Lock preset — always played when scenario activates.
+          **Presets (favorites) and library rows (Net Radio, Spotify, Server):**
+          - **Tap:** Play it immediately.
+          - **Double-tap:** Lock it — always played when the scenario activates. One lock per scenario, across favorites and library.
+          - **Hold:** Exclude it from random playback (it can still be tapped). A library row marked ⊘ in the Library view is excluded already; hold includes it for this scenario.
           - **🔒 with blue border:** Locked (always plays).
           - **⊘ with grey background:** Excluded (never randomized).
-          - **⚠ with amber border:** Preset text appears more than once in this player.
+          - **⚠ with amber border:** Favorite text appears more than once on this player.
           - **Blue background:** Currently playing.
+
+          **Library headings (🟢 Spotify, 📁 Server, 📻 Net Radio):**
+          - **Tap — browse.** Spotify points your Spotify account at the master and opens Spotify's web player in a new tab. Server and Net Radio open Home Assistant's Media page on the master (Server at the **Server browse root**, if set). What you pick plays.
+          - **Hold — save what is playing** into the library: Spotify what your account plays, Server the playlist or folder the master plays from, Net Radio the station the master played last. A popup says what was saved, or why not. Save a Server pick straight away — browsing on first saves the folder you browsed to.
+          - **No save while a favorite plays:** favorites stay on their player. Browsing from a heading leaves the favorite, so the new pick can be saved.
 
       # --- PLAYERS VIEW ---
       - type: markdown
@@ -1774,6 +2228,7 @@ views:
           - **Tap:** Link or unlink the player to/from the master player. If no scenario is active but the last one is still playing, tapping a dropped player rejoins it to that master.
           - **Double-tap:** Toggle power.
           - **Hold:** Unlink and power off — that player only, and the scenario ends. The other rooms are left as they are: hold a member and the rest play on, hold the **master** and they stay powered on but fall silent, having lost the source they were following. To switch everything off, tap the Scenarios header in Now Playing, or toggle the scenario off.
+          - **Tap <ha-icon icon="mdi:restart"></ha-icon>:** Restart the player, after a confirmation. It drops off the network for about 20 s and comes back with input, volume and IP unchanged. Greyed out on a player with no IP address of its own, such as the second zone of an AV receiver.
           - **White background:** Powered off (standby).
           - **Blue background:** Powered on (active).
           - **Grey background:** Unavailable (not connected).
@@ -1783,6 +2238,16 @@ views:
 
           **Note:** Players keep their group when powered off, so blue can show on a white tile until the next scenario regroups them, or until you hold the Scenarios header in Now Playing.
 
+      # --- LIBRARY VIEW ---
+      - type: markdown
+        content: |
+          ## <ha-icon icon="mdi:playlist-music"></ha-icon> Library
+
+          Every library source, grouped by type and sorted by name, whatever scenario is active.
+          - **Tap:** Rename it.
+          - **Double-tap:** Keep it out of random playback in every scenario (⊘); hold it on Now Playing to include it in one scenario. Double-tap again to undo.
+          - **Hold:** Delete it, after a confirmation. It also leaves every scenario's locks and exclusions.
+
       # --- SETTINGS VIEW ---
       - type: markdown
         content: |
@@ -1790,7 +2255,7 @@ views:
 
           **Stability — why so many timings?** The right values depend on your network, your devices and your group sizes. Every default here was measured in one house, not derived — expect to tune them.
 
-          **Timings & Limits.** How scenarios are built and how loud they get. These always apply.
+          **Scenarios.** How scenarios are built and how loud they get. These always apply.
           - **Settle between steps:** how long the package pauses between the steps of building or taking apart a group — unjoin, stop, join. Unlike everything else here it is a *unit* rather than a wall-clock figure: the individual pauses are 0.5x, 1x and 2x of it, because a stop settles faster than a group change. Raise it if a scenario sometimes comes up with a room missing, or a player left behind in the previous group. These are deliberately blind waits: Home Assistant reports a player as ungrouped the instant it is asked, before the device has acted, so there is nothing truthful to wait for. Distinct from **Trust players after** below, which covers what a player says about itself *after* playback starts; this one covers the group being built *before* it.
           - **Trust players after:** set this too short and two things go wrong without any drop having happened — the favorite indicator goes dark a few seconds after you tap a scenario, and member volumes drift away from the scenario's. Both because a player reports its new source and volume up to ~10 seconds *after* it starts playing, and until then what it says about itself describes the previous scenario. This is how long the package waits, from the moment playback starts, before believing players again (0 = believe them immediately). It gates the volume sync and the caption check as well as drop detection, so it keeps working with **Auto-recover** off.
           - **Trust dropout after:** the companion to **Trust players after** — that one is about what a player says of itself, this one about it being gone. How long a player must be missing from the group before the package treats the absence as real rather than a glitch. MusicCast devices drop out and rejoin by themselves — two rooms have been seen gone for a second and a third for seven, all returning unaided — and a player that comes back inside this window cancels the wait, so nothing happens at all. What happens when the window elapses depends on **Auto-recover**: on, the player is rejoined; off, the scenario is cleared. A player Home Assistant cannot see at all is the third case — it is not rejoined, because there is nothing to rejoin onto, and the scenario is kept so the package is still watching when it answers again. Raise it if something fires on drops that were healing on their own; lower it if a player that has genuinely left sits unlinked for too long.
@@ -1799,16 +2264,19 @@ views:
           - **Report failure after:** how long a scenario may be starting, or shutting down, before the package says it has failed. A grouping call that a device refuses stops the activation where it stands, and everything that would normally report a problem runs *later* in the same script — so the failure is silent by construction: two players powered on, no music, no scenario, nothing said. This watches from outside and raises a notification naming the scenario. It only reports; the lock is still cleared by **Drop scenario lock after**, which is why this number is much the shorter of the two. It has to outlast a legitimate rebuild — about 24 s for nine players here — so raise it if it ever fires while a scenario is still starting.
           - **Report offline player after:** how long a player of the playing scenario may be out of Home Assistant's reach — unplugged, or off the network — before a notification names it. The first question in a silent room is "why is there no sound?", and the notification answers it. An offline player does not come back by itself — it needs its power or network seen to — so there is nothing to wait out. The scenario keeps playing without it, the player rejoins by itself once it answers again, and the notification then clears. A player already offline when the scenario starts is reported straight away. It only reports, so it applies with **Auto-recover** off too. 0 = never report, for a player you unplug on purpose.
           - **Max volume:** a ceiling on the volumes the package sets itself — scenario volumes and members following the master (0% = off, no cap). Manual changes are never capped: any player, master or member, can be turned above it by hand — but members following a master above the cap stop at the cap.
+          - **Shuffle playlists:** a playlist starts with its source's shuffle on; off, with shuffle off, at its first track. Brittle by nature: Spotify keeps shuffle per account, and recalling a Spotify favorite turns it off.
+          - **Start at a random track:** only with shuffle on (dimmed otherwise). Once a playlist plays, skip to a random track, since a shuffled playlist still opens at its first one; the group is muted until the jump. Library Spotify and Server rows only, not favorites.
           - **Debug logging:** off in normal use. On, every player state change is logged (`MusicCast transport:`) with who caused it — Home Assistant or the device itself. Worth turning on while investigating why a scenario misbehaved: auto-recover fixes some faults within seconds, so the only trace of an incident can otherwise be the one line saying it was fixed.
-          **Hold the Stability header** to put every setting on the card back to the values below, after a confirmation. Use it when tuning has wandered and you want a known starting point — quicker than remembering which slider you moved.
+
+          **Hold the Stability header** to put every setting on the card, and the Server browse root, back to the values below, after a confirmation. Spotify account mappings are left alone. Use it when tuning has wandered and you want a known starting point — quicker than remembering which slider you moved.
 
           **Recovery.** Turn **Auto-recover** off and everything below the switch greys out — none of it does anything while recovery is off. Note that **Trust dropout after**, above, still applies: with recovery off a drop is no longer repaired, but the package still waits that long before believing it and clearing the scenario.
-          - **Auto-recover:** Put a scenario back the way it was when something outside Home Assistant disturbs it. Three cases: a player that drops out of the group is rejoined, playback that stops on its own — a Net Radio stream ending, say — is resumed on the master, and members that fall quiet underneath a master still reporting playing get the station re-asserted. Off: a drop just clears the scenario and the other two are left alone (you can still tap the scenario to restore it — see Now Playing).
+          - **Auto-recover:** Put a scenario back the way it was when something outside Home Assistant disturbs it. Three cases: a player that drops out of the group is rejoined, playback that stops on its own — a Net Radio stream ending, say — is resumed on the master, and members that fall quiet underneath a master still reporting playing are re-linked, with the station re-asserted only if they all stay silent. Off: a drop just clears the scenario and the other two are left alone (you can still tap the scenario to restore it — see Now Playing).
           - **Fix silence after:** how long a player must sit quiet — reporting nothing playing while the master still says it is playing, and while it is still linked to that master — before the package treats it as a real fault and restarts the music. Distinct from **Recheck after**, which is a wait *after* acting; this one is the wait *before*. Short values react sooner but fire on hiccups that heal themselves: players have been seen coming back on their own after 7 seconds.
           - **Max attempts / Recheck after:** how many times it retries a player before giving up on it, and how long it waits before checking whether the fix landed. The wait is also how long playback must stay stopped before a stop counts as real rather than a blip between tracks. Raise **Max attempts** if a player that does eventually come back is being given up on — the count under **Status** climbing to it, and a "could not be recovered" notification, is what that looks like. Raise **Recheck after** if recoveries are reported as failed and then turn out to have worked, which means the check is happening before the player has answered.
-          - **Re-link after / Check re-link after:** when players go quiet under a master that is still playing, the first thing tried is rebuilding the link — unlinking them and linking them straight back, which leaves the master alone so a playlist keeps its place. **Re-link after** is the pause between the two halves; too short and a player misses the rebuild and is left silent. **Check re-link after** is how long to let it settle before judging: players do not come back together, and judging too early reads a slow one as dead and falls back to restarting the station, which restarts a playlist for nothing. Both default to measured values — raise the first if a player is ever left out, the second if the fallback fires when it needn't.
+          - **Re-link after / Check re-link after:** when players go quiet under a master that is still playing, the first thing tried is rebuilding the link of just those players — unlinking them and linking them straight back, which leaves the master and the players still playing alone so a playlist keeps its place. The station is restarted only if every player is still silent after that. **Re-link after** is the pause between the two halves; too short and a player misses the rebuild and is left silent. **Check re-link after** is how long to let it settle before judging: players do not come back together, and judging too early reads a slow one as dead and falls back to restarting the station, which restarts a playlist for nothing. Both default to measured values — raise the first if a player is ever left out, the second if the fallback fires when it needn't.
           - **Close popup after:** how long the **Undo** popup stays on screen. Undo reverses whatever was just done — a rejoined player is put back where it was and the scenario cleared; resumed playback is paused again, leaving the group alone. Use it when the change was deliberate, e.g. you moved a player to another group, or stopped the music, in the MusicCast app. Set it to 0 for no popup: recoveries are then accepted silently, which is what you want once you trust them. A recovery that *fails* raises a notification regardless of this setting — that one you want to hear about. Restarting a silent scenario has no Undo: nobody can have meant every room to go quiet.
-          - **Status:** the last active scenario, the favorite it would restore, and how many recoveries are currently failing. Counted per scenario, per player — a player that recovers successfully drops out of the count, and activating a scenario clears it. A number climbing toward **Max attempts** means a player is about to be given up on.
+          - **Status:** the last active scenario, the source it would restore (a favorite or a library source, with its type — "— Net Radio", "— Spotify"), and how many recoveries are currently failing. Counted per scenario, per player — a player that recovers successfully drops out of the count, and activating a scenario clears it. A number climbing toward **Max attempts** means a player is about to be given up on.
 
           **The values the package ships with.** These are what **Reset** restores. They are timings measured on real hardware, not round numbers, and a fresh install starts *below* several of them — at each slider's minimum — so pressing **Reset** once is a reasonable part of setting up.
 
@@ -1829,7 +2297,10 @@ views:
           | Report failure after | 60 s |
           | Report offline player after | 5 s |
           | Max volume | 0 % (no cap) |
+          | Shuffle playlists | off |
+          | Start at a random track | off |
           | Debug logging | off |
+          | Server browse root | blank (top of the Server input) |
 
           **Scenarios section:**
           - **Tap header:** Create a new scenario (name, icon, master player).
@@ -1854,6 +2325,15 @@ views:
           - 📻 Net Radio  •  🎵 Cloud Service  •  🗄️ Other (Local / DLNA)
           - **⚠ prefix + amber border:** Preset text is duplicated on this player.
           - *Italic:* no other player has this favorite. Deliberately faint — a hint while you are looking at something else, not a warning. Double-tap the header for the other direction: which favorites are shared, and with whom.
+
+          **Library:**
+          - **Server browse root:** the Server menu folder the 📁 Server heading opens at, as the menu shows it: `<server>/<folder>/…`. Blank opens at the top.
+
+          **Spotify accounts:** which Spotify account each person saves, browses and plays with. A library entry always plays through the account that saved it.
+          - **Tap header:** Map a person to an account.
+          - **Tap row:** Change the account.
+          - **Double-tap row:** Make it the default (blue) — used by anyone without a mapping, by automations, and by entries saved before accounts were mapped.
+          - **Hold row:** Remove the mapping; that person then uses the default.
 
       # --- DISCOVERY VIEW ---
       - type: markdown

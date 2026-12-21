@@ -450,10 +450,11 @@ automation:
 
   - id: musiccast_detect_silent_members
     alias: "MusicCast: Detect silent members"
-    description: "Restart the master's stream when its members go quiet while it still reports playing."
+    description: "Re-link members that go quiet while the master still reports playing; re-assert the station if they all do."
     mode: single
     # Six members go quiet within a second, so all but the first are dropped here on
-    # purpose. Silently: the skip is the design, not something to warn about.
+    # purpose. Silently: the skip is the design, not something to warn about. The
+    # trigger does not say which member fired; the script finds every silent one itself.
     max_exceeded: silent
     variables:
       blank_states: ['', 'None', 'unknown', 'unavailable']
@@ -693,11 +694,15 @@ script:
       clear_on_fail:
         description: "Auto path: clear active_scenario if members are still missing after the retry"
         default: false
+      quiet:
+        description: "Caller reports the outcome itself — no popup, no notifications"
+        default: false
     sequence:
       # A `fields:` default only fills the UI service-call form; it is absent from
       # scope when an automation calls the script, so normalize it before use.
       - variables:
           manual: "{{ manual | default(false) }}"
+          quiet: "{{ quiet | default(false) }}"
           blank_states: ['', 'None', 'unknown', 'unavailable']
       - variables:
           scenario: "{{ states('input_text.musiccast_active_scenario') if states('input_text.musiccast_active_scenario') not in blank_states else states('input_text.musiccast_last_scenario') }}"
@@ -799,7 +804,7 @@ script:
           # gets a fresh attempt. Shares the notification_id with the retry failure below,
           # since both say the same thing about the same players.
           - if:
-              - "{{ not manual and capped | length > 0 }}"
+              - "{{ not manual and not quiet and capped | length > 0 }}"
             then:
               - action: persistent_notification.create
                 data:
@@ -809,7 +814,9 @@ script:
                     **{{ capped | map('state_attr', 'friendly_name') | list | join(', ') }}**
                     could not be rejoined to **{{ scenario }}** after {{ max_attempts }}
                     attempts and {{ 'is' if capped | length == 1 else 'are' }} no longer
-                    playing. Tap the scenario to try again.
+                    playing. Tap the scenario to try again. If that fails too, restart
+                    **{{ state_attr(master, 'friendly_name') }}** from the MusicCast app,
+                    then tap the scenario.
           # Out of contact is not a reason to clear, it is a reason to wait: the player was
           # never attempted, so the scenario stays set and the comparison runs again when it
           # answers — the same treatment the master gets above. A cap-exhausted member is a
@@ -835,8 +842,18 @@ script:
           group_members: "{{ allowed }}"
       - delay:
           seconds: "{{ states('input_number.musiccast_recovery_settle') | int(1) }}"
+      # Measured against every expected member, not only the ones tried above: a member
+      # can drop while this script runs, and the updating guard hides that drop from
+      # detection, so nothing else would try it.
       - variables:
-          still_missing: "{{ allowed | reject('in', (state_attr(master, 'group_members') or []) | select('in', musiccast_players) | list) | list }}"
+          still_missing: >-
+            {{ expand(expected
+                 | reject('in', ((state_attr(master, 'group_members') or []) | select('in', musiccast_players) | list) + [master])
+                 | reject('in', capped_ids) | list)
+               | rejectattr('state', 'in', ['unavailable', 'unknown'])
+               | map(attribute='entity_id') | list }}
+      - variables:
+          attempted: "{{ (allowed + still_missing) | unique | list }}"
       - if:
           - "{{ still_missing | length > 0 }}"
         then:
@@ -848,14 +865,37 @@ script:
               group_members: "{{ still_missing }}"
           - delay:
               seconds: "{{ states('input_number.musiccast_recovery_settle') | int(1) }}"
+      # One more pass for members that dropped during the retry itself, the last moment
+      # the updating guard still hides a drop from detection. Members already tried are
+      # excluded, so this costs a join and a settle only when something new went missing.
+      - variables:
+          late_missing: >-
+            {{ expand(expected
+                 | reject('in', ((state_attr(master, 'group_members') or []) | select('in', musiccast_players) | list) + [master])
+                 | reject('in', capped_ids) | reject('in', attempted) | list)
+               | rejectattr('state', 'in', ['unavailable', 'unknown'])
+               | map(attribute='entity_id') | list }}
+      - variables:
+          attempted: "{{ (attempted + late_missing) | unique | list }}"
+      - if:
+          - "{{ late_missing | length > 0 }}"
+        then:
+          - action: media_player.join
+            continue_on_error: true
+            target:
+              entity_id: "{{ master }}"
+            data:
+              group_members: "{{ late_missing }}"
+          - delay:
+              seconds: "{{ states('input_number.musiccast_recovery_settle') | int(1) }}"
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.musiccast_scenario_updating
       - variables:
           gm_final: "{{ (state_attr(master, 'group_members') or []) | select('in', musiccast_players) | list }}"
       - variables:
-          succeeded: "{{ allowed | select('in', gm_final) | list }}"
-          retry_failed: "{{ allowed | reject('in', gm_final) | list }}"
+          succeeded: "{{ attempted | select('in', gm_final) | list }}"
+          retry_failed: "{{ attempted | reject('in', gm_final) | list }}"
       - variables:
           new_attempts: >-
             {%- set ns = namespace(d={}) -%}
@@ -880,7 +920,7 @@ script:
           # dismisses after the timeout; Undo unjoins exactly the players that were
           # rejoined (baked in here — no handler automation or context helper).
           - if:
-              - "{{ not manual and states('sensor.musiccast_popup_timeout_ms') | int(0) > 0 }}"
+              - "{{ not manual and not quiet and states('sensor.musiccast_popup_timeout_ms') | int(0) > 0 }}"
             then:
               - action: browser_mod.popup
                 data:
@@ -904,7 +944,7 @@ script:
           # learns it happened. The id is unique per event so these stack rather than
           # replace each other: how many there are is the finding.
           - if:
-              - "{{ not manual }}"
+              - "{{ not manual and not quiet }}"
               - condition: state
                 entity_id: input_boolean.musiccast_debug
                 state: 'on'
@@ -917,14 +957,14 @@ script:
                     **{{ succeeded | map('state_attr', 'friendly_name') | list | join(', ') }}**
                     dropped out of **{{ scenario }}** and {{ 'was' if succeeded | length == 1 else 'were' }}
                     rejoined automatically.
-      # Re-run the missing test against the final group, then narrow it to the players that
-      # were reachable and are still absent. That set is what both the notice and the
-      # teardown key on: a player out of contact was never attempted, comes back on its
-      # own, and re-triggers the comparison when it does.
+      # Re-run the missing test against the final group, then narrow it to the players this
+      # run tried to join and that are still absent. That set is what both the notice and
+      # the teardown key on. Anything else missing was never attempted — out of contact, or
+      # gone after the last pass — so it is left for drop detection, with the scenario kept.
       - variables:
           final_missing: "{{ expected | reject('in', (gm_final + [master]) | unique | sort) | list }}"
       - variables:
-          still_failed: "{{ final_missing | reject('in', unreachable) | list }}"
+          still_failed: "{{ final_missing | select('in', attempted) | list }}"
       - if:
           - "{{ unreachable | length > 0 }}"
         then:
@@ -952,7 +992,7 @@ script:
           # rejoins", which should not silence a room that never came back. Fixed
           # notification_id so a repeat replaces the notice instead of stacking up.
           - if:
-              - "{{ not manual }}"
+              - "{{ not manual and not quiet }}"
             then:
               - action: persistent_notification.create
                 data:
@@ -961,7 +1001,9 @@ script:
                   message: >-
                     **{{ still_failed | map('state_attr', 'friendly_name') | list | join(', ') }}**
                     could not be rejoined to **{{ scenario }}** and {{ 'is' if still_failed | length == 1 else 'are' }}
-                    no longer playing. Tap the scenario to try again.
+                    no longer playing. Tap the scenario to try again. If that fails too, restart
+                    **{{ state_attr(master, 'friendly_name') }}** from the MusicCast app,
+                    then tap the scenario.
       - if:
           - "{{ (clear_on_fail | default(false)) and still_failed | length > 0 }}"
         then:
@@ -1162,15 +1204,23 @@ script:
   # observable tells them apart — the master reports `playing` either way. So this
   # escalates rather than guessing:
   #
-  #   1. Rebuild the distribution: unjoin the members, then join them back. Fixes a
-  #      dropped link, leaves the master alone, and costs a playlist nothing. A plain
-  #      join is useless here — the master still lists the members, so it is a no-op;
-  #      the link has to be torn down before it can be rebuilt.
-  #   2. Only if that leaves them silent, re-assert the station on the master. Fixes a
-  #      master whose own stream died, and is the destructive one: a playlist restarts
-  #      from the beginning, verified on Spotify. Needs a stored preset slot.
+  #   1. Rebuild the distribution for the silent members only: unjoin them, then join
+  #      them back. Fixes a dropped link, leaves the master and the members still
+  #      playing alone, and costs a playlist nothing. A plain join is useless here —
+  #      the master still lists the members, so it is a no-op; the link has to be torn
+  #      down before it can be rebuilt. Joining a subset adds to the group rather than
+  #      replacing it.
+  #   2. Only if that leaves every member silent, or the master stopped, re-assert the
+  #      station on the master. Fixes a master whose own stream died, and is the
+  #      destructive one: a playlist restarts from the beginning, verified on Spotify.
+  #      Needs a stored source. Some members silent and others playing means the
+  #      stream is fine, so restarting it would only interrupt the rooms that work;
+  #      the stuck members are reported instead.
   #
-  # Putting the re-link first also means a scenario with no stored slot is still
+  # The silent set is taken when the script starts. A member that falls quiet later
+  # triggers its own run once this one has finished.
+  #
+  # Putting the re-link first also means a scenario with no stored source is still
   # recoverable, which it was not when re-asserting was the only move.
   #
   # media_player.media_play is deliberately never used: the device already believes it
@@ -1190,12 +1240,12 @@ script:
           blank_states: ['', 'None', 'unknown', 'unavailable']
       - variables:
           scenario: "{{ states('input_text.musiccast_active_scenario') }}"
-          # The slot the master is playing; the snapshot covers the window where a
+          # The source key the master is playing; the snapshot covers the window where a
           # scenario has been cleared but the players are still up.
           slot: >-
-            {{ states('input_text.musiccast_active_source_preset')
-               if states('input_text.musiccast_active_source_preset') not in blank_states
-               else states('input_text.musiccast_last_preset') }}
+            {{ states('input_text.musiccast_active_source')
+               if states('input_text.musiccast_active_source') not in blank_states
+               else states('input_text.musiccast_last_source') }}
           attempts: "{{ (states('input_text.musiccast_recovery_attempts') | from_json) if states('input_text.musiccast_recovery_attempts') not in blank_states else {} }}"
       - variables:
           sc: "{{ state_attr('sensor.musiccast_scenarios', 'scenarios') or {} }}"
@@ -1205,6 +1255,7 @@ script:
       - variables:
           count: "{{ attempts.get(master, 0) | int }}"
           max_attempts: "{{ states('input_number.musiccast_recovery_max_attempts') | int(1) }}"
+          silent: "{{ expand(members) | selectattr('state', 'in', ['idle', 'paused']) | map(attribute='entity_id') | list }}"
 
       - if:
           - "{{ not master or members | length == 0 }}"
@@ -1215,6 +1266,18 @@ script:
               level: warning
               logger: musiccast
           - stop: "Nothing to act on"
+
+      # The caller's debounce ran before this started, so a member can have recovered in
+      # between. An empty target would also make the unjoin below act on nothing useful.
+      - if:
+          - "{{ silent | length == 0 }}"
+        then:
+          - action: system_log.write
+            data:
+              message: "MusicCast: No silent members left in {{ scenario }} — nothing to restart"
+              level: info
+              logger: musiccast
+          - stop: "No silent members"
 
       # A manual call is the user asking for this master, so it is never capped.
       - if:
@@ -1229,7 +1292,7 @@ script:
 
       - action: system_log.write
         data:
-          message: "MusicCast: members silent while {{ master }} reports playing — re-linking {{ members }} for {{ scenario }}"
+          message: "MusicCast: members silent while {{ master }} reports playing — re-linking {{ silent }} for {{ scenario }}"
           level: info
           logger: musiccast
 
@@ -1244,7 +1307,7 @@ script:
       - action: media_player.unjoin
         continue_on_error: true
         target:
-          entity_id: "{{ members }}"
+          entity_id: "{{ silent }}"
       - delay:
           seconds: "{{ states('input_number.musiccast_relink_gap') | float(10) | int }}"
       - action: media_player.join
@@ -1252,7 +1315,7 @@ script:
         target:
           entity_id: "{{ master }}"
         data:
-          group_members: "{{ members }}"
+          group_members: "{{ silent }}"
       # Members do not come back together, so judging early reads a slow player as a
       # dead one and escalates to stage 2 for nothing.
       - delay:
@@ -1260,43 +1323,69 @@ script:
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.musiccast_scenario_updating
+      # The join above can leave a member out of the master's group while the member
+      # still holds the group id, and the station re-assert below never adds anyone
+      # back. Rejoin whoever the master no longer lists before judging the result.
+      - action: script.musiccast_rejoin_missing_members
+        continue_on_error: true
+        data:
+          manual: "{{ manual }}"
+          quiet: true
 
       - variables:
           silent_after_relink: "{{ expand(members) | selectattr('state', 'in', ['idle', 'paused']) | map(attribute='entity_id') | list }}"
       - variables:
           relinked: "{{ states(master) == 'playing' and silent_after_relink | length == 0 }}"
+          # Off and out-of-contact members are not silence a re-assert could fix, so
+          # "every member" here counts only idle and paused ones.
+          escalate: >-
+            {{ states(master) != 'playing'
+               or silent_after_relink | length == members | length }}
 
-      # ---- Stage 2: re-assert the station, only if the re-link did not take ----
+      # ---- Stage 2: re-assert the station, only if every member is still silent ----
       #
       # This restarts a playlist from the beginning, so it is deliberately the fallback
       # rather than the first move. Needs a stored slot; without one there is nothing
       # further to try.
       - if:
-          - "{{ not relinked }}"
+          - "{{ not relinked and escalate }}"
         then:
           - if:
               - "{{ slot not in blank_states }}"
             then:
               - action: system_log.write
                 data:
-                  message: "MusicCast: re-link left {{ silent_after_relink }} silent — re-asserting preset {{ slot }} for {{ scenario }}"
+                  message: "MusicCast: re-link left {{ silent_after_relink }} silent — re-asserting {{ slot }} for {{ scenario }}"
                   level: info
                   logger: musiccast
-              - action: script.musiccast_play_preset_by_index
+              - action: script.musiccast_play_source
                 data:
-                  preset_index: "{{ slot | int }}"
+                  key: "{{ slot }}"
+                  scenario: "{{ scenario }}"
+                  apply_shuffle: false
+                continue_on_error: true
             else:
               - action: system_log.write
                 data:
-                  message: "MusicCast: re-link left {{ silent_after_relink }} silent and no preset slot is stored for {{ scenario }} — nothing further to try"
+                  message: "MusicCast: re-link left {{ silent_after_relink }} silent and no source is stored for {{ scenario }} — nothing further to try"
                   level: warning
                   logger: musiccast
 
-      # Only stage 2 needs this: it returns once play_preset_by_index has run its own
+      # Only stage 2 needs this: it returns once play_source has run its own
       # settle, and this is the shorter recovery settle on top for the members to
-      # follow the master. Harmless when stage 1 already succeeded.
+      # follow the master.
+      - variables:
+          reasserted: "{{ not relinked and escalate and slot not in blank_states }}"
       - delay:
-          seconds: "{{ 0 if relinked else (states('input_number.musiccast_recovery_settle') | int(1)) }}"
+          seconds: "{{ (states('input_number.musiccast_recovery_settle') | int(1)) if reasserted else 0 }}"
+      - if:
+          - "{{ reasserted }}"
+        then:
+          - action: script.musiccast_rejoin_missing_members
+            continue_on_error: true
+            data:
+              manual: "{{ manual }}"
+              quiet: true
 
       # Both halves matter: the master has to be playing, and the members — the only
       # thing that showed the fault — have to have stopped being quiet.
@@ -1313,10 +1402,14 @@ script:
       - variables:
           restarted: "{{ states(master) == 'playing' and still_silent | length == 0 }}"
 
+      # Read the counter again: the rejoin runs above write their own members' counts,
+      # and the copy taken at the start would overwrite them.
+      - variables:
+          attempts_now: "{{ (states('input_text.musiccast_recovery_attempts') | from_json) if states('input_text.musiccast_recovery_attempts') not in blank_states else {} }}"
       - variables:
           new_attempts: >-
             {%- set ns = namespace(d={}) -%}
-            {%- for k, v in attempts.items() if k != master -%}{%- set ns.d = ns.d | combine({k: v}) -%}{%- endfor -%}
+            {%- for k, v in attempts_now.items() if k != master -%}{%- set ns.d = ns.d | combine({k: v}) -%}{%- endfor -%}
             {%- if not restarted -%}{%- set ns.d = ns.d | combine({master: count + 1}) -%}{%- endif -%}
             {{ ns.d }}
       - action: input_text.set_value
@@ -1334,12 +1427,12 @@ script:
             data:
               message: >-
                 MusicCast: Restarted {{ scenario }} on {{ master }} by
-                {{ 're-linking its members' if relinked else 're-asserting preset ' ~ slot }} — all members playing
+                {{ 're-asserting ' ~ slot if reasserted else 're-linking ' ~ silent }} — all members playing
               level: info
               logger: musiccast
           # No Undo popup for this path. The other two recoveries offer one because the
-          # change they reverse might have been deliberate; silence in every room with
-          # the master insisting it plays is not something anyone can have intended.
+          # change they reverse might have been deliberate; a room falling silent while
+          # the master insists it plays is not something anyone can have intended.
           - if:
               - "{{ not manual }}"
               - condition: state
@@ -1353,15 +1446,18 @@ script:
                   message: >-
                     **{{ scenario }}** went silent while
                     **{{ state_attr(master, 'friendly_name') or master }}** still reported playing.
-                    {{ 'Re-linking the players brought it back, and playback kept its place.'
-                       if relinked else
-                       'Re-linking did not help, so the station was re-asserted — a playlist will have restarted from the beginning.' }}
+                    {{ 'Re-linking did not help, so the station was re-asserted — a playlist will have restarted from the beginning.'
+                       if reasserted else
+                       'Re-linking the silent players brought them back, and playback kept its place.' }}
         else:
           - action: system_log.write
             data:
               message: >-
                 MusicCast: Restart FAILED for {{ scenario }} — {{ master }} is {{ states(master) }},
-                still silent: {{ still_silent }} (re-link {{ 'and re-assert both' if slot not in blank_states else 'tried; no preset slot to re-assert' }})
+                still silent: {{ still_silent }}
+                ({{ 're-link tried; other members playing, so the station was not re-asserted' if not escalate
+                    else 're-link and re-assert both tried' if slot not in blank_states
+                    else 're-link tried; no source to re-assert' }})
               level: warning
               logger: musiccast
           - if:
@@ -1372,11 +1468,18 @@ script:
                   notification_id: musiccast_restart_failed
                   title: "MusicCast: couldn't restart"
                   message: >-
+                    {% if not escalate -%}
+                    Some players in **{{ scenario }}** went silent and re-linking them did not
+                    bring them back. The others are still playing, so the station was left alone.
+                    {%- else -%}
                     **{{ scenario }}** is silent and neither re-linking the players nor
-                    {{ 're-asserting its station' if slot not in blank_states else 'anything further (no preset slot is stored)' }}
-                    brought it back. {{ state_attr(master, 'friendly_name') or master }} reports
+                    {{ 're-asserting its station' if slot not in blank_states else 'anything further (no source is stored)' }}
+                    brought it back.
+                    {%- endif %} {{ state_attr(master, 'friendly_name') or master }} reports
                     *{{ states(master) }}*{{ ', still quiet: ' ~ (still_silent | map('replace', 'media_player.', '') | join(', ')) if still_silent else '' }}.
-                    Tap the scenario to start it again with a fresh favorite.
+                    Tap the scenario to start it again with a fresh favorite. If that fails too,
+                    restart **{{ state_attr(master, 'friendly_name') or master }}** from the
+                    MusicCast app, then tap the scenario.
 
   # Restore every Stability setting to the value the package ships with.
   #
@@ -1440,13 +1543,24 @@ script:
               data:
                 value: "{{ repeat.item[1] }}"
 
-      # The card's two switches are settings like the rest: recovery on, diagnostics off.
+      # The block's switches are settings like the rest: recovery on, shuffle, skip and
+      # diagnostics off.
       - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.musiccast_auto_recovery
       - action: input_boolean.turn_off
         target:
-          entity_id: input_boolean.musiccast_debug
+          entity_id:
+            - input_boolean.musiccast_shuffle
+            - input_boolean.musiccast_shuffle_skip
+            - input_boolean.musiccast_debug
+
+      # Blank = the Server browse opens at the Server input's top.
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.musiccast_server_browse_root
+        data:
+          value: ""
 
       - action: system_log.write
         data:

@@ -26,6 +26,13 @@ template:
           alarm_id_replacement: "sensor.$1_next_alarm"
           battery_level_replacement: "sensor.$1_battery_level"
 
+input_boolean:
+  # Shows a countdown to Christmas Eve, with the next Advent Sunday, from a week before the 1st
+  # of Advent through Christmas Eve. Hidden the rest of the year even when on.
+  screensaver_christmas_countdown:
+    name: "Christmas countdown"
+    icon: mdi:pine-tree
+
 input_select:
   screensaver_locale:
     name: "Set date format"

@@ -16,8 +16,10 @@ template:
   - sensor:
       # Compute a representative outdoor temperature based on dual sensors
       # SETUP: Two temperature sensors on opposite sides (East/West)
-      # - sensor.garage_framsidan_temperature: Morning/day sun exposure (East)
-      # - sensor.relax_baksidan_temperature: Day/evening sun exposure (West)
+      # - sensor.garage_framsidan_live: Morning/day sun exposure (East)
+      # - sensor.relax_baksidan_live: Day/evening sun exposure (West)
+      # Both are unavailable while their module is offline; the remaining side is then shown
+      # alone and `partial` is true.
       #
       # BEHAVIOR: Sensors experience significant temperature differences during:
       # - Morning (sunrise to ~noon): First sensor warmer
@@ -38,22 +40,29 @@ template:
         unit_of_measurement: "°C"
         state_class: measurement
         availability: >
-          {{ has_value('sensor.garage_framsidan_temperature')
-             and has_value('sensor.relax_baksidan_temperature') }}
+          {{ has_value('sensor.garage_framsidan_live')
+             or has_value('sensor.relax_baksidan_live') }}
         state: >
-          {{ ((states('sensor.garage_framsidan_temperature') | float
-               + states('sensor.relax_baksidan_temperature') | float) / 2) | round(1) }}
+          {% set t = [states('sensor.garage_framsidan_live'), states('sensor.relax_baksidan_live')]
+                     | select('is_number') | map('float') | list %}
+          {{ (t | sum / t | count) | round(1) if t else none }}
         attributes:
           low: >
-            {{ [states('sensor.garage_framsidan_temperature') | float,
-                states('sensor.relax_baksidan_temperature') | float] | min | round(1) }}
+            {% set t = [states('sensor.garage_framsidan_live'), states('sensor.relax_baksidan_live')]
+                       | select('is_number') | map('float') | list %}
+            {{ (t | min) | round(1) if t else none }}
           high: >
-            {{ [states('sensor.garage_framsidan_temperature') | float,
-                states('sensor.relax_baksidan_temperature') | float] | max | round(1) }}
+            {% set t = [states('sensor.garage_framsidan_live'), states('sensor.relax_baksidan_live')]
+                       | select('is_number') | map('float') | list %}
+            {{ (t | max) | round(1) if t else none }}
           # 2 degrees apart is where the two sides stop agreeing enough to average honestly.
           split: >
-            {{ (states('sensor.garage_framsidan_temperature') | float
-                - states('sensor.relax_baksidan_temperature') | float) | abs >= 2 }}
+            {% set t = [states('sensor.garage_framsidan_live'), states('sensor.relax_baksidan_live')]
+                       | select('is_number') | map('float') | list %}
+            {{ t | count == 2 and (t[0] - t[1]) | abs >= 2 }}
+          partial: >
+            {{ [states('sensor.garage_framsidan_live'), states('sensor.relax_baksidan_live')]
+               | select('is_number') | list | count == 1 }}
 
       # Weather description from forecast entity (mapped to local language)
       - name: "Screensaver Display Weather"
@@ -90,8 +99,8 @@ template:
       - name: "Screensaver Display Humidity"
         unique_id: screensaver_display_humidity
         unit_of_measurement: '%'
-        availability: "{{ has_value('sensor.relax_baksidan_humidity') }}"
-        state: "{{ states('sensor.relax_baksidan_humidity') | float }}"
+        availability: "{{ state_attr('sensor.relax_baksidan_live', 'humidity') is number }}"
+        state: "{{ state_attr('sensor.relax_baksidan_live', 'humidity') }}"
 
       - name: "Screensaver Display Wind Speed"
         unique_id: screensaver_display_wind_speed
@@ -133,8 +142,9 @@ input_text:
 
   # Cantabile remote opened in the phone's Fully when it is put on the Musikrum
   # charger; also the address checked to see whether Cantabile is running.
-  # The host must resolve from Home Assistant, so use the full name
-  # (e.g. laptop.localdomain). Empty: nothing opens.
+  # Use the laptop's fixed IP, not its name: a failed or stale DNS answer reads
+  # as "Cantabile not running" (e.g. http://192.168.1.40:35007/#/setlist).
+  # Empty: nothing opens.
   screensaver_musikrum_studio_url:
     name: "Screensaver Musikrum: Studio URL"
     max: 255
@@ -282,10 +292,15 @@ script:
     sequence:
       - condition: template
         value_template: "{{ states('input_text.musiccast_active_scenario') not in ['', 'None', 'unknown', 'unavailable'] }}"
-      - action: script.musiccast_scenario_mixer
+      # Started without waiting: the mixer runs for several seconds, and this script would refuse
+      # every double tap meanwhile. The mixer restarts on a new call, so the latest tap wins.
+      - action: script.turn_on
+        target:
+          entity_id: script.musiccast_scenario_mixer
         data:
-          scenario: "{{ states('input_text.musiccast_active_scenario') }}"
-          force_randomize: true
+          variables:
+            scenario: "{{ states('input_text.musiccast_active_scenario') }}"
+            force_randomize: true
 
   screensaver_hold:
     alias: "Screensaver: Handle hold"
@@ -433,8 +448,8 @@ automation:
 
   # Show the Cantabile Performer web remote on the phone when it is put on the
   # Musikrum charger at the keyboards. Cantabile runs on the studio laptop; its
-  # built-in web server answers on port 35007, and UniFi DNS resolves the laptop's
-  # name. The remote's page comes from input_text.screensaver_musikrum_studio_url.
+  # built-in web server answers on port 35007 at the laptop's fixed IP. The
+  # remote's page comes from input_text.screensaver_musikrum_studio_url.
   # The phone's Fully is not in HA's Fully Kiosk
   # integration, so the page is opened through a Companion app command that hands
   # the URL to Fully. While the phone stays on the charger, binary_sensor.cantabile_kors

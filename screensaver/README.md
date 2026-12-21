@@ -177,6 +177,7 @@ sensor you configure yourself:
 ### `screensaver_settings.yaml` (Generic)
 Ships as-is:
 - **`input_select.screensaver_locale`** — date and alarm-time format; see *Locale Configuration*
+- **`input_boolean.screensaver_christmas_countdown`** — off by default; see *Christmas Countdown*
 - **`sensor.screensaver_display_config`** — how the browser the display runs in maps to that device's
   alarm and battery sensors; see *Device-Specific Sensors*. Where the Triangulation package is also
   installed, the browser-id pattern follows the one defined there so there is only one to maintain.
@@ -832,6 +833,19 @@ August" for `en-US`, "måndag 04 augusti" for `sv-SE`.
 **Without the package** — a dashboard-only install — the helper does not exist, and the dashboard
 falls back to the `locale` anchor near the top of `dashboards/screensaver.yaml`. Edit that value
 instead.
+
+### Christmas Countdown
+
+Turn on Settings → Devices & Services → Helpers → *Christmas countdown* to show an Advent
+candlestick under the clock: one candle lit for each Advent Sunday reached, burning down over the
+season, next to the days left to Christmas Eve and the date of the next Advent Sunday. The card is
+[ha-adventsljusstake](https://github.com/Kenn1b/ha-adventsljusstake) by Kenn1b, nested unchanged
+apart from a transparent background and a compact layout without the baubles on screens narrower
+than 600 px.
+
+It appears a week before the 1st of Advent and stays through Christmas Eve; the rest of the year it
+is hidden even when the helper is on. The text is Swedish whatever the locale. A dashboard-only
+install has no helper, so it never shows.
 
 ### Adjusting Visual Hierarchy
 

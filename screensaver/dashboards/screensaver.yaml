@@ -117,6 +117,7 @@ decluttering_templates:
           #climate_details { animation: drift-slow calc(240s / var(--anim-speed-mult)) linear infinite alternate !important; }
           #alarm { animation: drift-slow calc(240s / var(--anim-speed-mult)) linear infinite alternate !important; }
           #forecast { animation: drift-fast calc(200s / var(--anim-speed-mult)) linear infinite alternate !important; }
+          #christmas { animation: drift-slow calc(240s / var(--anim-speed-mult)) linear infinite alternate !important; }
 
           /* Wide / desktop monitors: a two-column TOP section — LEFT = clock (date + time),
              RIGHT = weather summary (temp, conditions, humidity/wind) with the forecast beneath it
@@ -136,7 +137,7 @@ decluttering_templates:
                 "date     temp"
                 "time     climate"
                 "time     climate_details"
-                ".        forecast" !important;
+                "christmas forecast" !important;
               /* Fill the viewport so the inherited align-content:center can vertically centre the
                  (short) landscape composition instead of letting it sit pinned to the top. */
               min-height: 100vh !important;
@@ -151,6 +152,8 @@ decluttering_templates:
             #temp div { font-size: min(14vmin, 6vw) !important; }
             /* Forecast: confined to the RIGHT pane (under temp/climate), filling that column. */
             #forecast { justify-self: center !important; width: 100% !important; margin-top: 2vh !important; }
+            /* Advent candlestick: in the LEFT pane under the clock, beside the forecast. */
+            #christmas { justify-self: center !important; align-self: start !important; }
           }
 
       show_name: false
@@ -171,23 +174,24 @@ decluttering_templates:
         
         # Temperature display with conditional font sizing
         # The state is the mean; `split` says the two sides disagree enough to show both, and then
-        # `low`/`high` are what to show. Falls back to the mean alone if the attributes are missing.
+        # `low`/`high` are what to show. `partial` says one side is offline: the remaining side is
+        # shown with `--°` beside it. Falls back to the mean alone if the attributes are missing.
         temp: |
           [[[
             try {
               const s = states['sensor.screensaver_display_temperature'];
               const a = s?.attributes ?? {};
               // `unavailable` and `unknown` are designed states here - the sensor is unavailable
-              // whenever either source sensor is - so the state is only usable once it parses as a
+              // whenever both source sensors are - so the state is only usable once it parses as a
               // number. Without this check the display reads "unavailable°".
               const mean = Number.parseFloat(s?.state);
               if (!Number.isFinite(mean) && !(a.split === true && a.low != null && a.high != null)) {
                 return '--°';
               }
               const temps = (a.split === true && a.low != null && a.high != null)
-                ? [a.low, a.high]
-                : [mean];
-              const tempDisplay = temps.map(t => `${t}°`).join(' / ');
+                ? [`${a.low}°`, `${a.high}°`]
+                : a.partial === true ? [`${mean}°`, '--°'] : [`${mean}°`];
+              const tempDisplay = temps.join(' / ');
               const charLimit = parseInt(variables.char_limit);
               const fontSize = tempDisplay.length > charLimit ? variables.font_temp_small : variables.font_temp;
               return `<div style="font-size: ${fontSize};">${tempDisplay}</div>`;
@@ -203,24 +207,21 @@ decluttering_templates:
             return (weather && weather !== 'unavailable' && weather !== 'unknown') ? weather : '';
           ]]]
         
-        # Humidity and wind with middle dot separator
+        # Humidity and wind with middle dot separator. Humidity shows `--` when it has no value,
+        # as the temperature does; wind is left out when it has none.
         climate_details: |
           [[[
-            const humidity = parseFloat(states['sensor.screensaver_display_humidity']?.state)?.toFixed(0);
+            const h = parseFloat(states['sensor.screensaver_display_humidity']?.state);
             const wind = states['sensor.screensaver_display_wind_speed']?.state;
             const dir = states['sensor.screensaver_display_wind_direction']?.state;
 
-            const humidityValid = humidity && humidity !== 'unavailable' && humidity !== 'unknown';
+            const humidityStr = `${Number.isFinite(h) ? h.toFixed(0) : '--'} %`;
             const windValid = wind && wind !== 'unavailable' && wind !== 'unknown';
             const dirValid = dir && dir !== 'unavailable' && dir !== 'unknown' && parseFloat(wind) > 0;
 
             const windStr = windValid ? (dirValid ? `${wind} m/s ${dir}` : `${wind} m/s`) : null;
 
-            if (!humidityValid && !windStr) return '';
-            if (!humidityValid) return windStr;
-            if (!windStr) return `${humidity} %`;
-
-            return `${humidity} % · ${windStr}`;
+            return windStr ? `${humidityStr} · ${windStr}` : humidityStr;
           ]]]
 
         # Next alarm time for the active device (device-specific, via HA Companion App)
@@ -295,6 +296,194 @@ decluttering_templates:
             return location || charge;
           ]]]
 
+        # Advent candlestick (Swedish), from https://github.com/Kenn1b/ha-adventsljusstake.
+        # Shown from a week before the 1st of Advent through Christmas Eve while
+        # input_boolean.screensaver_christmas_countdown is on; the window is applied by the
+        # `display` style of this field below. do_not_eval keeps this card's [[[ ]]] templates
+        # for the nested button-card to evaluate with its own variables.
+        christmas:
+          do_not_eval: true
+          card:
+              type: custom:button-card
+              show_name: false
+              show_icon: false
+              show_state: false
+              show_label: false
+              tap_action:
+                action: none
+              # Redraws every minute: the templates read only the clock, never an entity, so
+              # nothing else triggers a redraw. Moves the candle burn-down and turns the
+              # countdown over at midnight.
+              update_timer: 1m
+              variables:
+                motiv: kulor
+                # Large layout needs about 500 px; narrower screens (phones) get the compact one,
+                # without the baubles so the text has room.
+                # Evaluated at render, so a resized window keeps its mode until reload.
+                stor: '[[[ return window.innerWidth > 600; ]]]'
+              styles:
+                card:
+                  - background: transparent
+                  - border: none
+                  - box-shadow: none
+                  - color: '#fff'
+                  - padding: 6px 12px 12px 12px
+                  - font-family: "'Inter','Segoe UI',system-ui,sans-serif"
+                grid:
+                  - grid-template-areas: '"j"'
+                  - grid-template-columns: 1fr
+                custom_fields:
+                  j:
+                    - justify-self: stretch
+                    - width: 100%
+              custom_fields:
+                j: |
+                  [[[
+                    const now = new Date();
+                    const y = now.getMonth() < 6 ? now.getFullYear() - 1 : now.getFullYear();
+                    const wd = new Date(y, 11, 25).getDay();
+                    const a4 = new Date(y, 11, 25 - (wd === 0 ? 7 : wd));
+                    const a1 = new Date(y, 11, a4.getDate() - 21);
+                    const t = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                    const D = 86400000;
+                    const ds = Math.round((t - a1) / D);
+                    const n = ds < 0 ? 0 : Math.min(4, Math.floor(ds / 7) + 1);
+                    const dl = Math.round((new Date(y, 11, 24) - t) / D);
+                    const nx = ['1:a', '2:a', '3:e', '4:e'];
+                    const man = [
+                      'jan',
+                      'feb',
+                      'mars',
+                      'april',
+                      'maj',
+                      'juni',
+                      'juli',
+                      'aug',
+                      'sep',
+                      'okt',
+                      'nov',
+                      'dec',
+                    ];
+                    const nyar = now.getMonth() === 11 && now.getDate() === 31;
+                    const big = dl > 0 ? String(dl) : dl === 0 ? 'God jul' : nyar ? 'Gott nytt år!' : 'God jul';
+                    const rub =
+                      dl > 0
+                        ? 'till julafton'
+                        : dl === 0
+                          ? 'idag är det julafton'
+                          : nyar
+                            ? 'idag är det nyårsafton'
+                            : '& gott nytt år';
+                    let und = '';
+                    if (ds >= 0 && ds <= 21 && ds % 7 === 0) {
+                      und = nx[n - 1] + ' advent idag';
+                    } else if (n < 4) {
+                      const nd = new Date(y, 11, a4.getDate() - 21 + 7 * n);
+                      const dd = Math.round((nd - t) / D);
+                      und =
+                        nx[n] +
+                        ' advent ' +
+                        (dd === 1 ? 'imorgon' : dd < 7 ? 'på söndag' : nd.getDate() + ' ' + man[nd.getMonth()]);
+                    } else if (dl > 0) {
+                      und = 'Alla fyra ljus tända';
+                    }
+                    const defs = `<defs><radialGradient id='julglod'><stop offset='0' stop-color='#F2C94C' stop-opacity='0.55'/><stop offset='1' stop-color='#F2C94C' stop-opacity='0'/></radialGradient></defs>`;
+                    const star = `<circle cx='66' cy='18' r='24' fill='url(#julglod)' opacity='0.5'><animate attributeName='opacity' values='0.3;0.9;0.3' dur='4s' repeatCount='indefinite'/></circle><polygon points='73.1,10.9 66,18 64.44,16.44' fill='#D9B45A'/><polygon points='73.1,10.9 66,18 67.56,19.56' fill='#8F6A20'/><polygon points='58.9,10.9 66,18 64.44,19.56' fill='#D9B45A'/><polygon points='58.9,10.9 66,18 67.56,16.44' fill='#8F6A20'/><polygon points='73.1,25.1 66,18 67.56,16.44' fill='#D9B45A'/><polygon points='73.1,25.1 66,18 64.44,19.56' fill='#8F6A20'/><polygon points='58.9,25.1 66,18 67.56,19.56' fill='#D9B45A'/><polygon points='58.9,25.1 66,18 64.44,16.44' fill='#8F6A20'/><polygon points='66,2 66,18 62.8,18' fill='#F4D98A'/><polygon points='66,2 66,18 69.2,18' fill='#B8892B'/><polygon points='66,46 66,18 69.2,18' fill='#F4D98A'/><polygon points='66,46 66,18 62.8,18' fill='#B8892B'/><polygon points='46,18 66,18 66,21.2' fill='#F4D98A'/><polygon points='46,18 66,18 66,14.8' fill='#B8892B'/><polygon points='86,18 66,18 66,14.8' fill='#F4D98A'/><polygon points='86,18 66,18 66,21.2' fill='#B8892B'/><circle cx='66' cy='18' r='1.8' fill='#FFF4D0'><animate attributeName='opacity' values='0.6;1;0.6' dur='4s' repeatCount='indefinite'/></circle>`;
+                    let c = '';
+                    const burn = a4 - a1;
+                    for (let i = 0; i < 4; i++) {
+                      const cx = 21 + i * 30;
+                      const on = i < n;
+                      const tand = new Date(a1.getFullYear(), a1.getMonth(), a1.getDate() + 7 * i);
+                      const f = on ? Math.max(0, Math.min(1, (now - tand) / burn)) : 0;
+                      const h = Math.round(42 - f * (42 - 9));
+                      const top = 102 - h;
+                      const dy = top - 60;
+                      c += `<rect x='${cx - 7}' y='${top}' width='14' height='${h}' rx='2' fill='${on ? '#B3242C' : '#5E262B'}'/><rect x='${cx - 4.5}' y='${top + 2}' width='2.2' height='${Math.max(0, h - 4)}' rx='1.1' fill='#fff' opacity='${on ? 0.18 : 0.07}'/>`;
+                      if (on) {
+                        c += `<ellipse cx='${cx}' cy='${top + 0.5}' rx='5.5' ry='1.6' fill='#E0565E' opacity='0.9'/><rect x='${cx + 2.5}' y='${top}' width='2.6' rx='1.3' height='3' fill='#C7333B'><animate attributeName='height' values='3;${Math.min(14, h - 4)};${Math.min(14, h - 4)};3' keyTimes='0;0.75;0.92;1' dur='${16 + i * 3.5}s' repeatCount='indefinite'/><animate attributeName='opacity' values='1;1;0;0' keyTimes='0;0.8;0.92;1' dur='${16 + i * 3.5}s' repeatCount='indefinite'/></rect><rect x='${cx - 5.5}' y='${top}' width='2.2' rx='1.1' height='5' fill='#C7333B' opacity='0.9'/>`;
+                      }
+                      c += `<line x1='${cx}' y1='${top}' x2='${cx}' y2='${top - 5}' stroke='#777' stroke-width='1.5'/><rect x='${cx - 9}' y='99' width='18' height='8' rx='2' fill='#A88B5C'/><rect x='${cx - 9}' y='99' width='18' height='2' rx='1' fill='#D9BF8A' opacity='0.6'/>`;
+                      if (on) {
+                        c += `<circle cx='${cx}' cy='${47 + dy}' r='12' fill='url(#julglod)' opacity='0.6'><animate attributeName='opacity' values='0.45;0.8;0.5;0.75;0.45' dur='${2 + i * 0.3}s' repeatCount='indefinite'/></circle><ellipse cx='${cx}' cy='${48 + dy}' rx='4' ry='7' fill='#F2C94C'><animate attributeName='ry' values='7;8;6.5;7.5;7' dur='${1.1 + i * 0.17}s' repeatCount='indefinite'/></ellipse><ellipse cx='${cx}' cy='${50 + dy}' rx='1.8' ry='3.5' fill='#fff' opacity='0.7'/>`;
+                      }
+                    }
+                    let gs = 3;
+                    const gr = () => {
+                      gs = (gs * 16807) % 2147483647;
+                      return gs / 2147483647;
+                    };
+                    const kvist = (x, yy, a, len) => {
+                      let nd = '',
+                        lt = '';
+                      for (let t = 1.2; t < len; t += 1.5) {
+                        const l = (len - t) * 0.36 + 1.4;
+                        const fx = (t + l * 0.7).toFixed(1);
+                        nd += `M${t.toFixed(1)},0L${fx},${(-l).toFixed(1)}M${t.toFixed(1)},0L${fx},${l.toFixed(1)}`;
+                        lt += `M${t.toFixed(1)},0L${fx},${(-l * 0.85).toFixed(1)}`;
+                      }
+                      return `<g transform='translate(${x.toFixed(1)},${yy.toFixed(1)}) rotate(${a.toFixed(0)})' stroke-linecap='round' fill='none'><path d='M0,0L${len.toFixed(1)},0' stroke='#24402B' stroke-width='1.2'/><path d='${nd}' stroke='#2F5A3A' stroke-width='1.1'/><path d='${lt}' stroke='#4E8A5C' stroke-width='0.6' opacity='0.8'/></g>`;
+                    };
+                    let gNer = '',
+                      gUpp = '',
+                      gBar = '';
+                    const gn = 18;
+                    for (let i = 0; i < gn; i++) {
+                      const x = 8 + (116 * i) / (gn - 1) + (gr() - 0.5) * 4;
+                      gNer += kvist(x, 110, 90 + (gr() - 0.5) * 90, 6 + gr() * 3);
+                      gUpp += kvist(x, 108, -90 + (gr() - 0.5) * 120, 7 + gr() * 4);
+                    }
+                    gUpp += kvist(4, 109, 180 + (gr() - 0.5) * 30, 10) + kvist(128, 109, (gr() - 0.5) * 30, 10);
+                    for (let i = 0; i < 5; i++) {
+                      const bx = 14 + i * 26 + (gr() - 0.5) * 6;
+                      const by = 106 + gr() * 4;
+                      [
+                        [0, 0],
+                        [2.6, 1.2],
+                        [1, -2.6],
+                      ].forEach(([ox, oy]) => {
+                        gBar += `<circle cx='${(bx + ox).toFixed(1)}' cy='${(by + oy).toFixed(1)}' r='1.5' fill='#C8102E'/><circle cx='${(bx + ox - 0.5).toFixed(1)}' cy='${(by + oy - 0.5).toFixed(1)}' r='0.45' fill='#fff' opacity='0.7'/>`;
+                      });
+                    }
+                    const gran = gNer + gUpp + gBar;
+                    const kula = (x, l, r, f, d) =>
+                      `<g><animateTransform attributeName='transform' type='rotate' values='-3 ${x} 8;3 ${x} 8;-3 ${x} 8' dur='${d}s' repeatCount='indefinite'/><line x1='${x}' y1='8' x2='${x}' y2='${l}' stroke='#555' stroke-width='1'/><rect x='${x - 3}' y='${l}' width='6' height='4' rx='1' fill='#B0A084'/><circle cx='${x}' cy='${l + 4 + r}' r='${r}' fill='${f}'/><circle cx='${x - r * 0.35}' cy='${l + 4 + r * 0.6}' r='${r * 0.28}' fill='#fff' opacity='0.35'/></g>`;
+                    const k =
+                      kula(22, 34, 11, '#D4AF37', 5) +
+                      kula(52, 58, 14, '#9E3B32', 6.5) +
+                      kula(80, 24, 9, '#B0A084', 4.5);
+                    let g = `<path d='M-4,9 Q48,3 100,7' stroke='#4a3a28' stroke-width='2.5' fill='none'/>`;
+                    for (let x = -2; x < 100; x += 3.5) {
+                      const tt = (x + 4) / 104;
+                      const yb = (1 - tt) * (1 - tt) * 9 + 2 * (1 - tt) * tt * 3 + tt * tt * 7;
+                      g += `<line x1='${x}' y1='${yb}' x2='${x - 6}' y2='${yb - 5}' stroke='#2F4A35' stroke-width='1.6' stroke-linecap='round'/><line x1='${x}' y1='${yb}' x2='${x - 6}' y2='${yb + 6}' stroke='#3E6B4A' stroke-width='1.6' stroke-linecap='round'/>`;
+                    }
+                    const stor = !!variables.stor;
+                    const motiv = variables.motiv || 'stjarna';
+                    const small = (x, y, r, f, d, b) => {
+                      let s = '';
+                      for (let i = 0; i < 12; i++) {
+                        const a = (i * Math.PI) / 6;
+                        const c1 = Math.cos(a),
+                          s1 = Math.sin(a);
+                        s += `<line x1='${(c1 * r * 0.3).toFixed(1)}' y1='${(s1 * r * 0.3).toFixed(1)}' x2='${(c1 * r).toFixed(1)}' y2='${(s1 * r).toFixed(1)}' stroke='${f}' stroke-width='1.6' stroke-linecap='round'/><circle cx='${(c1 * r * 1.18).toFixed(1)}' cy='${(s1 * r * 1.18).toFixed(1)}' r='1.3' fill='${f}'/>`;
+                      }
+                      return `<circle cx='${x}' r='1.6' fill='${f}' opacity='0'><animate attributeName='cy' values='118;${y};${y}' keyTimes='0;0.3;1' dur='${d}s' begin='${b}s' repeatCount='indefinite'/><animate attributeName='opacity' values='0.9;0.9;0;0' keyTimes='0;0.28;0.32;1' dur='${d}s' begin='${b}s' repeatCount='indefinite'/></circle><g transform='translate(${x} ${y})'><circle r='${r * 0.9}' fill='url(#julglod)' opacity='0'><animate attributeName='opacity' values='0;0;0.7;0;0' keyTimes='0;0.3;0.36;0.6;1' dur='${d}s' begin='${b}s' repeatCount='indefinite'/></circle><g opacity='0'><animateTransform attributeName='transform' type='scale' values='0;0;1;1.12' keyTimes='0;0.3;0.52;1' dur='${d}s' begin='${b}s' repeatCount='indefinite'/><animate attributeName='opacity' values='0;0;1;1;0;0' keyTimes='0;0.3;0.34;0.6;0.88;1' dur='${d}s' begin='${b}s' repeatCount='indefinite'/>${s}</g></g>`;
+                    };
+                    const fyr =
+                      `<defs><radialGradient id='julglod'><stop offset='0' stop-color='#F2C94C' stop-opacity='0.55'/><stop offset='1' stop-color='#F2C94C' stop-opacity='0'/></radialGradient></defs>` +
+                      small(30, 34, 20, '#D4AF37', 3.2, 0) +
+                      small(70, 26, 16, '#9E3B32', 3.6, -1.4) +
+                      small(56, 70, 13, '#B0A084', 2.8, -2.2) +
+                      small(20, 80, 10, '#F2C94C', 3.4, -0.7);
+                    const hoger = nyar
+                      ? `<svg viewBox='0 -4 96 120' width='${stor ? 108 : 86}' height='${stor ? 134 : 107}' style='flex-shrink:0'>${fyr}</svg>`
+                      : motiv === 'kulor'
+                        ? `<svg viewBox='0 -4 96 120' width='${stor ? 108 : 86}' height='${stor ? 134 : 107}' style='flex-shrink:0'>${k}${g}</svg>`
+                        : `<svg viewBox='36 -8 60 62' width='108' height='112' style='flex-shrink:0'>${star}</svg>`;
+                    return `<div style='display:flex;align-items:center;gap:12px;width:100%'><svg viewBox='0 30 132 88' width='118' height='79' style='flex-shrink:0'>${defs}<rect x='12' y='112' width='8' height='5' rx='1' fill='#6E5A3E'/><rect x='112' y='112' width='8' height='5' rx='1' fill='#6E5A3E'/><rect x='4' y='106' width='124' height='7' rx='3' fill='#8C7350'/><rect x='6' y='106' width='120' height='2' rx='1' fill='#C2A36E' opacity='0.7'/>${c}${gran}</svg><div style='flex:1;display:flex;flex-direction:column;gap:2px;min-width:0;text-align:center;align-items:center;line-height:1.15'><span style='font-size:${dl > 0 ? (stor ? 32 : 26) : stor ? 32 : 26}px;font-weight:500;color:#fff;line-height:1;white-space:${nyar ? 'normal' : 'nowrap'}'>${big}${dl > 0 ? `<span style='font-size:${stor ? 24 : 20}px;font-weight:400;margin-left:8px;color:${stor ? '#aaa' : '#fff'}'>${dl === 1 ? 'dag' : 'dagar'}${stor ? ' till julafton' : ''}</span>` : ''}</span>${stor && dl > 0 ? '' : `<span style='font-size:${stor ? 24 : 20}px;color:#aaa'>${rub}</span>`}<span style='font-size:${stor ? 17 : 14}px;color:#B0A084'>${und}</span></div>${stor ? hoger : ''}</div>`;
+                  ]]]
+
         # Embedded weather forecast card
         forecast:
           card:
@@ -334,10 +523,11 @@ decluttering_templates:
         # applied via a CSS @media query in the card_mod block above (#container override).
         grid:
           - display: grid
-          - grid-template-rows: auto auto auto auto auto auto
+          - grid-template-rows: auto auto auto auto auto auto auto
           - grid-template-areas: |
               "date"
               "time"
+              "christmas"
               "temp"
               "climate"
               "climate_details"
@@ -389,6 +579,26 @@ decluttering_templates:
             - color: '[[color_secondary]]'
             - opacity: 0.6
             - z-index: 10
+          christmas:
+            - grid-area: christmas
+            # button-card wraps a nested card in a div that stops presses from reaching this
+            # card's own tap, double-tap and hold actions; this lets them through.
+            - pointer-events: none
+            # Visible from a week before the 1st of Advent through Christmas Eve, while the
+            # countdown toggle is on. 4th Advent is the last Sunday on or before Dec 24.
+            - display: |
+                [[[
+                  if (states['input_boolean.screensaver_christmas_countdown']?.state !== 'on') return 'none';
+                  const now = new Date();
+                  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                  const eve = new Date(today.getFullYear(), 11, 24);
+                  const advent1 = new Date(eve.getFullYear(), 11, 24 - eve.getDay() - 21);
+                  const daysUntil = (d) => Math.round((d - today) / 864e5);
+                  return (daysUntil(eve) < 0 || daysUntil(advent1) > 7) ? 'none' : 'block';
+                ]]]
+            - color: '[[color_primary]]'
+            - text-align: center
+            - line-height: 1.3
           forecast:
             - grid-area: forecast
             - width: 80vw

@@ -9,26 +9,29 @@
 # -----------------------------------------------------------------------------
 shell_command:
   # Fetch preset list from MusicCast device
-  musiccast_get_presets: 'curl -s "http://{{ ip }}/YamahaExtendedControl/v1/netusb/getPresetInfo"'
+  musiccast_get_presets: 'curl -s -m 2 --connect-timeout 1 "http://{{ ip }}/YamahaExtendedControl/v1/netusb/getPresetInfo"'
 
-  # Read randomization state: CSV file with preset_num,state pairs
-  # Returns JSON: {"1": "normal", "3": "locked", "5": "excluded"}
-  musiccast_randomization_read: 'bash /config/packages/musiccast/randomization_persistor.sh read "{{ scenario }}"'
+  # Read randomization state: CSV file with source_key,state pairs
+  # Returns JSON keyed by typed source key: {"preset:3": "L", "preset:5": "X"}
+  # A bare slot number in the file is read as preset:N.
+  musiccast_randomization_read: 'python3 -B /config/packages/musiccast/randomization_persistor.py read "{{ scenario }}"'
 
-  # Write randomization state: Save preset states to CSV file
-  # Takes: scenario, csv_content (preset_num,state lines)
-  musiccast_randomization_write: 'bash /config/packages/musiccast/randomization_persistor.sh write "{{ scenario }}" "{{ csv_content }}"'
+  # Write randomization state: Save source states to CSV file
+  # Takes: scenario, csv_content (source_key,state lines)
+  musiccast_randomization_write: 'python3 -B /config/packages/musiccast/randomization_persistor.py write "{{ scenario }}" "{{ csv_content | base64_encode }}"'
 
 # ================================================================
 # RANDOMIZATION STATE CONSTANTS
 # ================================================================
 # - "L" (code_locked):   preset is locked; always selected during randomization
 # - "X" (code_excluded): preset is excluded from random selection
-# - "N" (code_normal):   the default. Stored by absence — no CSV row is written for it,
+# - "I" (code_included): source is included in random selection; needed only for a library
+#                        source whose randomize is X, which is excluded unless included
+# - "N" (code_normal):   the default: included, or excluded for a library source whose
+#                        randomize is X. Stored by absence - no CSV row is written for it,
 #                        so N exists at runtime but never in a file.
-# Short codes minimize JSON size for 40-preset scenarios (helper 255 char limit).
 #
-# Every script that needs them opens with its own `variables:` block naming the three:
+# Every script that needs them opens with its own `variables:` block naming the ones it uses:
 #
 #   - variables:
 #       code_normal: 'N'
@@ -55,12 +58,6 @@ shell_command:
 # ================================================================
 
 input_text:
-  # Randomization state for the active scenario: JSON map {preset_num: state}
-  # Loaded from CSV when active_scenario changes; no initial: so HA persists across restarts
-  musiccast_presets_state:
-    name: Randomization State (Active Scenario)
-    max: 255
-
   # The player the favorite check is currently holding, as "entity|power|volume".
   # Written before the player is powered on and cleared once it is restored, so a run
   # that is killed rather than aborted leaves the one player it disturbed named here.
@@ -225,7 +222,10 @@ script:
                 its master **{{ state_attr(master, 'friendly_name') or master }}**
                 is {{ states(master) }}. Check that the device is powered and on the network,
                 then try again.
+          - variables:
+              result: {linked: false}
           - stop: "Master {{ master }} unreachable"
+            response_variable: result
 
       # 3. Stop any current playback on master
       - action: media_player.media_stop
@@ -263,6 +263,25 @@ script:
               message: "MusicCast: Scenario link {{ scenario }} — members did not join: {{ not_linked }}"
               level: warning
               logger: musiccast
+          # A group that never formed produces no later group change, so drop detection
+          # never runs for it and this is the only point where the missing rooms are known.
+          # Fixed notification_id so a repeat replaces the notice instead of stacking up.
+          - action: persistent_notification.create
+            data:
+              notification_id: musiccast_link_incomplete
+              title: "MusicCast: scenario started without some players"
+              message: >-
+                **{{ (state_attr('sensor.musiccast_scenarios_labels', 'scenarios') or {}).get(scenario, {}).get('name', scenario) }}** started, but
+                **{{ not_linked | map('state_attr', 'friendly_name') | list | join(', ') }}**
+                did not join and {{ 'is' if not_linked | length == 1 else 'are' }} silent.
+                Tap the scenario twice to try again. If that fails too, restart
+                **{{ state_attr(master, 'friendly_name') or master }}** from the MusicCast app.
+
+      # The caller reads linked to tell a started group from an unreachable master.
+      - variables:
+          result: {linked: true}
+      - stop: "Linked"
+        response_variable: result
 
   # Play random preset on master
   # ----------------------------
@@ -298,10 +317,60 @@ script:
           ip: "{{ master_ip }}"
         response_variable: preset_response
 
-      # 3. Validate response before parsing
-      - if:
-          - condition: template
-            value_template: "{{ preset_response.stdout | length == 0 }}"
+      # 3. An empty response leaves no favorites; library sources can still play,
+      # so the run stops only if the pool below comes out empty.
+      - variables:
+          presets_unread: "{{ preset_response.stdout | length == 0 }}"
+
+      # 4. Parse and select random valid preset
+      - variables:
+          presets: "{{ [] if presets_unread else (preset_response.stdout | from_json).preset_info }}"
+
+      # Read randomization state (excluded/locked presets)
+      - action: shell_command.musiccast_randomization_read
+        data:
+          scenario: "{{ scenario }}"
+        response_variable: randomization_response
+
+      - variables:
+          randomization_state: "{{ (randomization_response.stdout | default('{}')) | from_json if (randomization_response.stdout | default('{}')) != '' else {} }}"
+          # Randomization state codes, defined here for the whole file and aliased by the
+          # scripts below — this is the first use, and a YAML alias cannot look ahead.
+          # Only L, X and I are ever written: normal is stored by absence of a row, so N
+          # exists at runtime but never reaches a CSV.
+          code_normal: 'N'
+          code_locked: 'L'
+          code_excluded: 'X'
+          code_included: 'I'
+
+      # The pool: every populated favorite plus every library row, minus the keys
+      # excluded for this scenario, and minus library rows whose randomize is X unless
+      # this scenario includes or locks them. Each key has the same chance.
+      - variables:
+          library_items: "{{ state_attr('sensor.musiccast_library', 'items') or [] }}"
+          favorite_keys: >
+            {% set ns = namespace(keys=[]) %}
+            {% for i in range(presets | length) %}
+              {% if presets[i].input != 'unknown' and presets[i].text != '' %}
+                {% set ns.keys = ns.keys + ['preset:' ~ (i + 1)] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.keys }}
+      - variables:
+          live_library_keys: "{{ library_items | map(attribute='key') | list }}"
+          not_included_keys: >-
+            {{ library_items | selectattr('randomize', 'eq', code_excluded) | map(attribute='key')
+               | reject('in', randomization_state | dictsort | selectattr(1, 'in', [code_included, code_locked]) | map(attribute=0) | list)
+               | list }}
+      - variables:
+          pool: "{{ (favorite_keys + live_library_keys) | reject('in', randomization_state | dictsort | selectattr(1, 'eq', code_excluded) | map(attribute=0) | list) | reject('in', not_included_keys) | list }}"
+          locked_key: >-
+            {{ randomization_state | dictsort | selectattr(1, 'eq', code_locked) | map(attribute=0) | first | default('') }}
+      - variables:
+          lock_live: "{{ locked_key in favorite_keys or locked_key in live_library_keys }}"
+          play_locked: "{{ locked_key != '' and lock_live and not force_randomize }}"
+
+      - if: "{{ presets_unread }}"
         then:
           - action: system_log.write
             data:
@@ -309,9 +378,12 @@ script:
               message: >-
                 MusicCast: no preset response from {{ master }} ({{ master_ip }}) — check its
                 entry in sensor.musiccast_player_ips, or re-run the network scan if its address changed.
+                {{- ' — playing from the library' if pool or play_locked else '' }}
               level: error
               logger: musiccast
-          # No input type: nothing is playing, so the URI and the slot stay blank.
+      - if: "{{ presets_unread and not pool and not play_locked }}"
+        then:
+          # Nothing is going to play, so only the error caption is set.
           - action: script.musiccast_set_source
             data:
               caption: "#error - see log#"
@@ -326,66 +398,46 @@ script:
               entity_id: input_boolean.musiccast_scenario_updating
           - stop: "No response from {{ master }} ({{ master_ip }})"
 
-      # 4. Parse and select random valid preset
+      # A lock on a key that cannot play (empty slot, removed library row) falls
+      # back to a random key, and says so.
+      - if: "{{ locked_key != '' and not lock_live and not force_randomize }}"
+        then:
+          - action: system_log.write
+            data:
+              level: warning
+              logger: musiccast
+              message: "MusicCast: locked {{ locked_key }} for {{ scenario }} cannot play (empty favorite or removed library row) — playing a random source instead"
+          - action: persistent_notification.create
+            data:
+              notification_id: "musiccast_lock_unavailable_{{ scenario | slugify }}"
+              title: "MusicCast: locked source unavailable"
+              message: >-
+                **{{ locked_key }}** is locked for
+                **{{ (state_attr('sensor.musiccast_scenarios_labels', 'scenarios') or {}).get(scenario, {}).get('name', scenario) }}**
+                {% if presets_unread and locked_key.startswith('preset:') -%}
+                but the player did not report its favorites, so a random library source plays instead.
+                {%- else -%}
+                but is an empty favorite or a removed library row, so a random source plays instead.
+                Unlock it, or replace the source.
+                {%- endif %}
+
       - variables:
-          presets: "{{ (preset_response.stdout | from_json).preset_info }}"
+          play_key: "{{ locked_key if play_locked else (pool | random if pool else 'preset:1') }}"
 
-      # Read randomization state (excluded/locked presets)
-      - action: shell_command.musiccast_randomization_read
-        data:
-          scenario: "{{ scenario }}"
-        response_variable: randomization_response
-
+      # Lit before the volumes are applied, so the dashboard shows at once what is
+      # starting.
       - variables:
-          randomization_state: "{{ (randomization_response.stdout | default('{}')) | from_json if (randomization_response.stdout | default('{}')) != '' else {} }}"
-          # Randomization state codes, defined here for the whole file and aliased by the
-          # scripts below — this is the first use, and a YAML alias cannot look ahead.
-          # Only L and X are ever written: normal is stored by absence of a row, so N
-          # exists at runtime but never reaches a CSV.
-          code_normal: 'N'
-          code_locked: 'L'
-          code_excluded: 'X'
-
-      # Check for a locked preset
-      - variables:
-          locked_preset_num: >
-            {%- set ns = namespace(locked=0) -%}
-            {%- for key, val in randomization_state.items() -%}
-            {%- if val == code_locked -%}{%- set ns.locked = key | int -%}{%- endif -%}
-            {%- endfor -%}
-            {{ ns.locked }}
-      # If locked preset exists and NOT force_randomize, use it; otherwise select randomly from filtered list
-      - choose:
-          - conditions:
-              - condition: template
-                value_template: "{{ locked_preset_num > 0 and not force_randomize }}"
-            sequence:
-              - variables:
-                  preset_num: "{{ locked_preset_num }}"
-                  preset_name: "{{ presets[locked_preset_num - 1].text if locked_preset_num > 0 else 'Unknown' }}"
-                  preset_input: "{{ presets[locked_preset_num - 1].input if locked_preset_num > 0 else 'unknown' }}"
-          - conditions: []
-            sequence:
-              - variables:
-                  # Build list of valid preset indices (1-based), excluding "unknown" input and excluded presets
-                  valid_indices: >
-                    {% set ns = namespace(indices=[]) %}
-                    {% for i in range(presets | length) %}
-                      {% if presets[i].input != 'unknown' and presets[i].text != '' and randomization_state.get((i+1) | string) != code_excluded %}
-                        {% set ns.indices = ns.indices + [i + 1] %}
-                      {% endif %}
-                    {% endfor %}
-                    {{ ns.indices }}
-                  preset_num: "{{ valid_indices | random if valid_indices else 1 }}"
-                  preset_name: "{{ presets[preset_num - 1].text if preset_num > 0 else 'Unknown' }}"
-                  preset_input: "{{ presets[preset_num - 1].input if preset_num > 0 else 'unknown' }}"
-
-      # 4. Save preset slot, name and source type
+          play_caption: >-
+            {% if play_key.startswith('preset:') %}
+              {% set n = play_key[7:] | int(0) %}
+              {{ presets[n - 1].text if presets | length >= n > 0 else '' }}
+            {% else %}
+              {{ library_items | selectattr('key', 'eq', play_key) | map(attribute='label') | first | default(play_key) }}
+            {% endif %}
       - action: script.musiccast_set_source
         data:
-          preset: "{{ preset_num }}"
-          caption: "{{ preset_name }}"
-          input_type: "{{ preset_input }}"
+          source: "{{ play_key }}"
+          caption: "{{ play_caption | trim }}"
 
       # Record timestamp for stale caption detection
       - action: input_text.set_value
@@ -394,194 +446,68 @@ script:
         data:
           value: "{{ as_timestamp(now()) | int }}"
 
-      # 6. Apply captured volumes BEFORE playback (avoid loud surprises)
+      # 5. Apply captured volumes BEFORE playback (avoid loud surprises)
       # Note: continue_on_error prevents volume apply failure from breaking scenario activation
       - action: script.musiccast_apply_volumes
         data:
           scenario: "{{ scenario }}"
         continue_on_error: true
 
-      # 7. Play preset on master
-      - action: media_player.play_media
-        target:
-          entity_id: "{{ master }}"
+      # 6. Play through the dispatcher, like a tap: it verifies playback, retries a
+      # favorite once, reports a failure, sets the source and caption, settles, and
+      # catches a drifted Net Radio station. It leaves the guard to this script.
+      - action: script.musiccast_play_source
         data:
-          media_content_id: "presets:{{ preset_num }}"
-          media_content_type: music
+          key: "{{ play_key }}"
+          scenario: "{{ scenario }}"
+          presets: "{{ presets }}"
+          timestamp: false
+        response_variable: play_result
+        continue_on_error: true
 
-      # The group is built and the right music is playing, so the now-playing state is
-      # trustworthy from here — let the dashboard draw it rather than making it wait out
-      # the settle below. A no-op on the direct re-randomize path, which never sets this.
+      # A drawn key that did not play gets one more draw from the rest. Not for a locked
+      # key, and not when the key could not be tried at all.
+      - variables:
+          redraw_pool: "{{ pool | reject('eq', play_key) | list }}"
+      - if:
+          - "{{ not play_locked and redraw_pool | length > 0 }}"
+          - "{{ play_result is defined and play_result is mapping and not play_result.get('ok', false) and not play_result.get('refused', false) }}"
+        then:
+          - variables:
+              second_key: "{{ redraw_pool | random }}"
+          - action: system_log.write
+            data:
+              level: info
+              logger: musiccast
+              message: "MusicCast: {{ play_key }} did not play on {{ scenario }} — drawing {{ second_key }} instead"
+          - action: script.musiccast_play_source
+            data:
+              key: "{{ second_key }}"
+              scenario: "{{ scenario }}"
+              presets: "{{ presets }}"
+              timestamp: false
+            response_variable: second_result
+            continue_on_error: true
+          # Something plays after all, so the first key's notice no longer describes the
+          # scenario; the log keeps the failure.
+          - if: "{{ second_result is defined and second_result is mapping and second_result.get('ok', false) }}"
+            then:
+              - action: persistent_notification.dismiss
+                data:
+                  notification_id: "musiccast_preset_did_not_start_{{ play_key | trim | slugify }}"
+
+      # The dispatcher releases this right after the first play request; this covers
+      # a refusal, which stops it before it gets that far. A no-op on the direct
+      # re-randomize path, which never sets it.
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.musiccast_activation_in_progress
-
-      # 8. Let the hardware settle before releasing the guard. The master reports its new
-      # source/media_artist up to ~10 s after play_media, long after this script returns.
-      # While the guard is down, that late device update is indistinguishable from an
-      # external change: the volume sync scales the members off it, and
-      # detect_stale_caption blanks a correct caption.
-      - delay:
-          seconds: "{{ states('input_number.musiccast_activation_settle') | int(0) }}"
-
-      # 8a. Did it actually start? play_media and the device's own recallPreset both
-      # report success even when the stored favorite is dead: the input is selected and
-      # playback stops. Nothing downstream notices — the scenario is active, the favorite
-      # is lit, and no room is playing. A wait rather than a bare test because
-      # musiccast_activation_settle can be 0, which would read the state before the device
-      # had any chance to start; this returns the moment it plays and only spends the
-      # ceiling when it genuinely does not.
-      - wait_template: "{{ is_state(master, 'playing') }}"
-        timeout: "{{ states('input_number.musiccast_player_settle_timeout') | float(5) }}"
-        continue_on_timeout: true
-
-      # 8b. Recall once more before concluding anything. A device sometimes takes the
-      # recall, selects the input and never starts: observed 2026-08-11 on a Spotify
-      # favorite that sat idle for 64 s after the first attempt and played 1.6 s after
-      # the second, with the same slot on the same player. So a stalled first attempt
-      # says nothing about the favorite, and a second one is nearly free.
-      - if:
-          - condition: template
-            value_template: "{{ not is_state(master, 'playing') }}"
-        then:
-          - action: media_player.play_media
-            target:
-              entity_id: "{{ master }}"
-            data:
-              media_content_id: "presets:{{ preset_num }}"
-              media_content_type: music
-          - wait_template: "{{ is_state(master, 'playing') }}"
-            timeout: "{{ states('input_number.musiccast_player_settle_timeout') | float(5) }}"
-            continue_on_timeout: true
-          # Worth a line even when it works: a dropped recall is invisible once the
-          # retry covers it, and how often it happens is the thing worth knowing.
-          - if:
-              - condition: template
-                value_template: "{{ is_state(master, 'playing') }}"
-            then:
-              - action: system_log.write
-                data:
-                  message: >-
-                    MusicCast: preset {{ preset_num }} "{{ preset_name }}" on {{ master }} ignored the
-                    first recall and started on the second. The favorite is fine; the device dropped
-                    the request.
-                  level: info
-                  logger: musiccast
-
-      - if:
-          - condition: template
-            value_template: "{{ not is_state(master, 'playing') }}"
-        then:
-          # What this run selected and played, taken from the run rather than read back
-          # from the helpers. The helpers are written by musiccast_set_source and are
-          # blank whenever that write has not landed or a teardown cleared them, which
-          # produces a notice naming no preset at all — useless exactly when something
-          # has gone wrong. These three are always populated by the time playback is
-          # attempted, and the input type distinguishes a dead Net Radio directory entry
-          # from a Spotify reference, which fail for different reasons.
-          - variables:
-              dead_slot: "{{ preset_num }}"
-              dead_caption: "{{ preset_name }}"
-              dead_input: "{{ preset_input }}"
-              dead_state: "{{ states(master) }}"
-          - action: system_log.write
-            data:
-              message: >-
-                MusicCast: preset {{ dead_slot }} "{{ dead_caption }}" ({{ dead_input or 'unknown input' }})
-                on {{ master }} did not start on two recalls — master is {{ dead_state }}. The device
-                accepted both and selected the input, so no layer reports an error. Two stalls in a
-                row make the favorite a likelier cause than a dropped request, but neither is
-                established: try the preset from the dashboard, and if it fails on every activation
-                check it and consider re-saving from a live source. Selecting the same preset in the
-                MusicCast app reports whether it is unavailable, which is the quickest confirmation.
-                Start latency also varies by source, and only Net Radio, server lists and Spotify
-                favorites have been tested in live use. A master that is `off` or `unavailable` is a
-                different fault: the device never came up, so nothing was played to begin with.
-              level: warning
-              logger: musiccast
-          # Surface it: silence is the only symptom, and nothing in the UI distinguishes a
-          # dead favorite from a tap that never registered. Fixed notification_id so
-          # repeated attempts replace the notice instead of stacking up.
-          - action: persistent_notification.create
-            data:
-              notification_id: musiccast_preset_did_not_start
-              title: "MusicCast: scenario is silent"
-              # Phrased for every caller: the mixer also runs from a double-tap or the
-              # screensaver with force_randomize, where nothing was "activated" and the
-              # scenario may not even have been the active one.
-              message: >-
-                Preset **{{ dead_slot }}** ("{{ dead_caption }}", {{ dead_input or 'unknown input' }}) on
-                **{{ state_attr(master, 'friendly_name') or master }}** was accepted but
-                never started, so
-                **{{ (state_attr('sensor.musiccast_scenarios_labels', 'scenarios') or {}).get(scenario, {}).get('name', scenario) }}**
-                is silent. The player reports **{{ dead_state }}**, after two recalls.
-                {% if dead_state in ['off', 'unavailable'] -%}
-                That is the player never coming up rather than a bad favorite — check it is
-                powered and on the network, then activate again.
-                {%- else -%}
-                Try the preset from the dashboard. If it plays there, this was more likely a
-                dropped request than a bad favorite. If it fails there too, check the preset
-                and consider re-saving it from a live source in the MusicCast app.
-                {%- endif %}
-
-      # 9. The device has settled, so its media_artist is now the truth about what is
-      # streaming. A Net Radio preset stores a directory reference plus a label frozen
-      # when the favorite was saved; if the broadcaster re-points the channel, the
-      # preset plays a different station under the old name and no API reports it.
-      # Show what is playing rather than the label, and name both in the log so the
-      # drifted preset can be replaced or excluded. No retry — the request was
-      # honoured, so playing it again would tune the same wrong station.
-      # Net Radio only: for any other input the device reports track metadata rather
-      # than a station, so there is nothing to compare and the label stands.
-      # Compared case-insensitively: preset labels and stream metadata often differ
-      # only in capitalisation for the same station.
-      - variables:
-          shown_caption: "{{ states('input_text.musiccast_active_source_caption') }}"
-          playing_station: "{{ state_attr(master, 'media_artist') }}"
-      - if:
-          - condition: template
-            value_template: >-
-              {{ state_attr(master, 'source') == 'Net Radio'
-                 and playing_station not in ['', none, 'unknown', 'unavailable']
-                 and shown_caption not in blank_states
-                 and (playing_station | trim | lower) != (shown_caption | trim | lower) }}
-        then:
-          - action: system_log.write
-            data:
-              message: >-
-                MusicCast: preset "{{ shown_caption }}" on {{ master }} is playing
-                "{{ playing_station }}" — showing the station that is actually streaming.
-                The preset's stored station reference has drifted; re-save or replace it.
-              level: warning
-              logger: musiccast
-          # Surface it for the same reason as the dead-favorite branch above: the music
-          # plays, so nothing looks wrong, and the drift is only visible to someone who
-          # knows what the preset was meant to be. Fixed notification_id per preset so a
-          # second drifted preset gets its own notice rather than replacing this one.
-          - action: persistent_notification.create
-            data:
-              notification_id: "musiccast_preset_drifted_{{ states('input_text.musiccast_active_source_preset') }}"
-              title: "MusicCast: preset plays the wrong station"
-              message: >-
-                Preset **{{ states('input_text.musiccast_active_source_preset') }}** on
-                **{{ state_attr(master, 'friendly_name') or master }}** is saved as
-                "{{ shown_caption }}" but is streaming **{{ playing_station }}**.
-                The broadcaster re-pointed the channel; the favorite still plays, so
-                nothing is broken — re-save or replace it when convenient.
-          # The slot is passed back unchanged: this branch runs right after this script
-          # played it, so it still reproduces the station the device reports — only the
-          # preset's stored label has drifted.
-          - action: script.musiccast_set_source
-            data:
-              caption: "{{ playing_station }}"
-              input_type: net_radio
-              preset: "{{ states('input_text.musiccast_active_source_preset') }}"
 
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.musiccast_scenario_updating
 
-      # 10. The dashboard's preset lists and musiccast_play_preset_by_index read
+      # 10. The dashboard's preset lists and a favorite tap or replay read
       # sensor.musiccast_media_player_presets, and its scan_interval is a day (see POLLING
       # in media_players.yaml), so a favorite re-saved in the MusicCast app stays stale
       # there until a network scan. An activation is the one thing that happens often and
@@ -645,28 +571,69 @@ script:
               entity_id: input_text.musiccast_active_scenario
             data:
               value: "{{ scenario }}"
-          # Relight the playing favorite from the snapshot, but ONLY if the master's live
-          # source still confirms it: a Net Radio station whose station name (media_artist)
-          # still equals the snapshot caption. Any other case — a station/source change, or
-          # any Spotify source (HA can't tell a playlist switch from the next track) — is
-          # unconfirmable, so leave the caption blank rather than relight a wrong favorite.
-          # Set the URI BEFORE the caption: writing a non-blank caption re-fires
-          # musiccast_record_source, which re-snapshots last_uri from the live URI, so the
-          # URI must already be in place.
+          # Relight the playing source from the snapshot, but ONLY if the master's live
+          # source still confirms it:
+          #   favorite: a Net Radio station whose station name (media_artist) still equals
+          #     the snapshot caption; a Spotify favorite is unconfirmable (HA can't tell a
+          #     playlist switch from the next track);
+          #   netradio: the Net Radio input playing the station name in the key;
+          #   server: the Server input, with the playlist path read back equal to the key;
+          #   spotify: the Spotify input, with what the account plays (Web API) equal to
+          #     the key.
+          # Anything else leaves the caption blank rather than relight a wrong source.
+          # Writing a non-blank caption re-fires musiccast_record_source, which
+          # re-snapshots both helpers; musiccast_set_source writes the key first, so the
+          # snapshot comes back unchanged.
+          - variables:
+              master: "{{ sc.get(scenario, {}).get('master', '') }}"
+              snap: "{{ states('input_text.musiccast_last_caption') }}"
+              snap_key: "{{ states('input_text.musiccast_last_source') }}"
+          - variables:
+              snap_type: "{{ snap_key.split(':')[0] if ':' in snap_key else '' }}"
+              readback_key: ""
+          - if: "{{ snap_type == 'server' and state_attr(master, 'source') == 'Server' }}"
+            then:
+              - action: shell_command.musiccast_get_playing_server
+                data:
+                  ip: "{{ (state_attr('sensor.musiccast_player_ips', 'by_entity') or {}).get(master.split('.')[1] if '.' in master else '', 'unknown') }}"
+                response_variable: playing_response
+                continue_on_error: true
+              - variables:
+                  readback_key: >-
+                    {% set out = playing_response.get('stdout', '') | trim if playing_response is defined and playing_response is mapping else '' %}
+                    {% set r = out | from_json if out.startswith('{') else {} %}
+                    {{ 'server:' ~ r.path if r.get('ok') else '' }}
+          - if: "{{ snap_type == 'spotify' and state_attr(master, 'source') == 'Spotify' }}"
+            then:
+              - action: script.musiccast_resolve_spotify_account
+                data:
+                  key: "{{ snap_key }}"
+                response_variable: resolved
+              - action: shell_command.musiccast_get_playing_spotify
+                data:
+                  account: "{{ resolved.account }}"
+                response_variable: playing_response
+                continue_on_error: true
+              - variables:
+                  readback_key: >-
+                    {% set out = playing_response.get('stdout', '') | trim if playing_response is defined and playing_response is mapping else '' %}
+                    {% set r = out | from_json if out.startswith('{') else {} %}
+                    {{ r.key if r.get('ok') else '' }}
           - variables:
               confirmed: >-
-                {% set master = sc.get(scenario, {}).get('master', '') %}
-                {% set snap = states('input_text.musiccast_last_caption') %}
-                {{ snap not in blank_states
-                   and state_attr(master, 'source') == 'Net Radio'
-                   and state_attr(master, 'media_artist') == snap }}
-          # The snapshot's URI is passed through rather than rebuilt: it was already
-          # built from the input type that was playing, which the snapshot does not keep.
+                {% set parts = snap_key.split(':', 2) %}
+                {{ snap not in blank_states and (
+                     (readback_key != '' and readback_key == snap_key)
+                       if snap_type in ['server', 'spotify'] else
+                     (state_attr(master, 'source') == 'Net Radio' and parts | length == 3
+                      and state_attr(master, 'media_artist') == parts[2])
+                       if snap_type == 'netradio' else
+                     (state_attr(master, 'source') == 'Net Radio'
+                      and state_attr(master, 'media_artist') == snap)) }}
           - action: script.musiccast_set_source
             data:
-              preset: "{{ states('input_text.musiccast_last_preset') if confirmed else '' }}"
+              source: "{{ states('input_text.musiccast_last_source') if confirmed else '' }}"
               caption: "{{ states('input_text.musiccast_last_caption') if confirmed else '' }}"
-              uri: "{{ states('input_text.musiccast_last_uri') if confirmed else '' }}"
           - action: script.musiccast_rejoin_missing_members
             data:
               manual: true
@@ -750,6 +717,21 @@ script:
           - action: script.musiccast_scenario_link
             data:
               scenario: "{{ scenario }}"
+            response_variable: link_result
+
+          # The link has already reported an unreachable master. Nothing plays, so the
+          # mixer, which normally lowers the flags, never runs: lower them here. The
+          # outgoing scenario is already torn down, so nothing may claim to be active.
+          - if: "{{ not link_result.linked }}"
+            then:
+              - action: script.musiccast_clear_scenario
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.musiccast_activation_in_progress
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.musiccast_scenario_updating
+              - stop: "Link failed for {{ scenario }}"
 
           # Step 3: Wait for group_members attribute to propagate from hardware to HA
           # Without this delay, active_scenario would be committed before HA sees the updated
@@ -773,68 +755,6 @@ script:
             data:
               scenario: "{{ scenario }}"
               force_randomize: false
-
-  # Play preset by index on active scenario master
-  # -----------------------------------------------
-  musiccast_play_preset_by_index:
-    alias: "MusicCast: Play Preset by Index"
-    mode: restart
-    fields:
-      preset_index:
-        description: "Preset index (1-based)"
-    sequence:
-      # Raise the device guard for the same reason the mixer does: the master reports
-      # its new source/media_artist up to ~10 s after play_media, and with the guard
-      # down that echo looks like an external change — detect_stale_caption would blank
-      # the caption this script just set. Released after the settle below.
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.musiccast_scenario_updating
-
-      - variables:
-          active_scenario: "{{ states('input_text.musiccast_active_scenario') }}"
-
-      - variables:
-          master: "{{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(active_scenario, {}).get('master', '') }}"
-
-      - variables:
-          preset_info: >
-            {% set all_presets = state_attr('sensor.musiccast_media_player_presets', 'presets') or {} %}
-            {{ all_presets.get(master, []) }}
-
-      - variables:
-          preset: "{{ preset_info | selectattr('num', 'eq', preset_index | int) | first | default({}) }}"
-
-      # The slot comes from the looked-up preset rather than the argument, so an index
-      # that is not in the list leaves all three blank instead of naming a preset that
-      # was never found.
-      - action: script.musiccast_set_source
-        data:
-          preset: "{{ preset.get('num') or '' }}"
-          caption: "{{ preset.get('text') or '' }}"
-          input_type: "{{ preset.get('input') or '' }}"
-
-      # Record timestamp for stale caption detection
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_active_source_timestamp
-        data:
-          value: "{{ as_timestamp(now()) | int }}"
-
-      - action: media_player.play_media
-        target:
-          entity_id: "{{ master }}"
-        data:
-          media_content_id: "presets:{{ preset_index }}"
-          media_content_type: music
-
-      # Same settle as scenario activation, then release the guard.
-      - delay:
-          seconds: "{{ states('input_number.musiccast_activation_settle') | int(0) }}"
-
-      - action: input_boolean.turn_off
-        target:
-          entity_id: input_boolean.musiccast_scenario_updating
 
   # Favorite check — play every populated preset on every player and report the
   # slots that never start. Held from the Media Players header card.
@@ -1277,17 +1197,17 @@ script:
   # -------------------------------------------------------
   musiccast_set_favorite_state:
     alias: "MusicCast: Set favorite randomization state"
-    description: "Set a favorite state using short codes: 'N'=normal, 'L'=locked, 'X'=excluded"
+    description: "Set a source's randomization state using short codes: 'N'=normal, 'L'=locked, 'X'=excluded, 'I'=included"
     mode: single
     fields:
       scenario:
         description: "Scenario name"
         example: "sauna"
-      preset_num:
-        description: "Preset number (1-based)"
-        example: "1"
+      key:
+        description: "Typed source key"
+        example: "preset:1"
       state:
-        description: "State code: 'N'=normal, 'L'=locked, 'X'=excluded"
+        description: "State code: 'N'=normal, 'L'=locked, 'X'=excluded, 'I'=included"
         example: "L"
     sequence:
       # Read current CSV as JSON
@@ -1300,14 +1220,14 @@ script:
           code_normal: 'N'
           code_locked: 'L'
           code_excluded: 'X'
+          code_included: 'I'
 
-      # The preset states after this change, as a dict keyed by preset number.
-      # Stays an object so the two derivations below can index it. Normal is stored by
-      # absence: setting it drops the key instead of writing a row.
+      # The source states after this change, as a dict keyed by typed source key.
+      # Normal is stored by absence: setting it drops the key instead of writing a row.
       - variables:
           final_map: >
             {% set raw_map = (read_response.stdout | default('{}')) | from_json %}
-            {% set target_key = preset_num | string %}
+            {% set target_key = key %}
             {% if state == code_normal %}
               {% set ns = namespace(result={}) %}
               {% for k, v in raw_map.items() %}
@@ -1320,23 +1240,19 @@ script:
               {{ raw_map | combine({target_key: state}) }}
             {% endif %}
 
-      # Both derivations of final_map. A separate block because a variables: block is
-      # evaluated as a single unit, so final_map is not visible inside its own block.
+      # A separate block because a variables: block is evaluated as a single unit, so
+      # final_map is not visible inside its own block.
       - variables:
-          # Keys sorted numerically; only locked and excluded are written, since a missing
-          # row means normal.
+          # Only locked, excluded and included are written, since a missing row means
+          # normal. randomization_persistor.py sorts the lines.
           csv_lines: >
             {% set ns = namespace(lines=[]) %}
-            {% for key_int in final_map.keys() | map('int') | sort %}
-              {% set key_str = key_int | string %}
-              {% if final_map[key_str] in (code_locked, code_excluded) %}
-                {% set ns.lines = ns.lines + [key_str ~ ',' ~ final_map[key_str]] %}
+            {% for key in final_map.keys() %}
+              {% if final_map[key] in (code_locked, code_excluded, code_included) %}
+                {% set ns.lines = ns.lines + [key ~ ',' ~ final_map[key]] %}
               {% endif %}
             {% endfor %}
             {{ ns.lines | join('\n') }}
-          # For the helper the dashboard reads. to_json, matching the other writer of
-          # this helper — tojson spaces its separators, and the helper caps at 255 chars.
-          final_state_map: "{{ final_map | to_json }}"
 
       # Write updated CSV back to file
       - action: shell_command.musiccast_randomization_write
@@ -1344,37 +1260,27 @@ script:
           scenario: "{{ scenario }}"
           csv_content: "{{ csv_lines }}"
 
-      # Refresh locks sensor (reads all CSV files — covers all scenarios)
+      # Refresh the locks sensor (reads all CSV files — covers all scenarios); the
+      # dashboard reads favorite states from it
       - action: homeassistant.update_entity
         target:
           entity_id: sensor.musiccast_randomization_locks
 
-      # Update active state helper only when this scenario is currently active
-      - if:
-          - condition: template
-            value_template: "{{ scenario == states('input_text.musiccast_active_scenario') }}"
-        then:
-          - action: input_text.set_value
-            target:
-              entity_id: input_text.musiccast_presets_state
-            data:
-              value: "{{ final_state_map }}"
-
-  # Toggle favorite excluded state (double-tap on preset)
-  # -------------------------------------------------------
+  # Toggle favorite excluded state (hold on preset)
+  # -------------------------------------------------
   musiccast_toggle_excluded:
     alias: "MusicCast: Toggle favorite from randomization"
-    description: "Double-tap on preset: toggle excluded/normal state, or unlock if locked"
+    description: "Hold on a source: toggle between included and excluded, or unlock if locked"
     mode: single
     fields:
       scenario:
         description: "Scenario name"
         example: "sauna"
-      preset_num:
-        description: "Preset number to toggle"
-        example: "2"
+      key:
+        description: "Typed source key to toggle"
+        example: "preset:2"
     sequence:
-      # Read current state for this preset
+      # Read current state for this source
       - action: shell_command.musiccast_randomization_read
         data:
           scenario: "{{ scenario }}"
@@ -1384,33 +1290,45 @@ script:
           code_normal: 'N'
           code_locked: 'L'
           code_excluded: 'X'
+          code_included: 'I'
 
-      # Determine next state: locked or excluded → normal, normal → excluded
+      # Locked -> normal. Otherwise flip between included and excluded; a flip that lands
+      # on the source's default stores normal (no row), any other flip stores I or X. The
+      # default is excluded for a library source whose randomize is X, included otherwise.
       - variables:
           state_map: "{{ ((read_response.stdout | default('{}')) | from_json) if (read_response.stdout | default('{}')) != '' else {} }}"
-          current_state: "{{ state_map.get(preset_num | string, code_normal) }}"
-          next_state: "{% if current_state in (code_locked, code_excluded) %}{{ code_normal }}{% else %}{{ code_excluded }}{% endif %}"
+          current_state: "{{ state_map.get(key, code_normal) }}"
+          default_in: >-
+            {{ (state_attr('sensor.musiccast_library', 'items') or [])
+               | selectattr('key', 'eq', key) | selectattr('randomize', 'eq', code_excluded)
+               | list | count == 0 }}
+      - variables:
+          shown_in: "{{ current_state in (code_locked, code_included) or (current_state == code_normal and default_in) }}"
+      - variables:
+          next_state: >-
+            {% if current_state == code_locked or (not shown_in) == default_in %}{{ code_normal }}
+            {%- elif shown_in %}{{ code_excluded }}
+            {%- else %}{{ code_included }}{% endif %}
 
-      # Call set_favorite_state script with short code
       - action: script.musiccast_set_favorite_state
         data:
           scenario: "{{ scenario }}"
-          preset_num: "{{ preset_num }}"
+          key: "{{ key }}"
           state: "{{ next_state }}"
 
-  # Lock a favorite (long-press on preset)
+  # Lock a favorite (double-tap on preset)
   # ----------------------------------------
   musiccast_lock_favorite:
     alias: "MusicCast: Lock favorite for randomization"
-    description: "Long-press on preset: toggle lock (enforces single lock per scenario)"
+    description: "Double-tap on a source: toggle lock (one lock per scenario, favorites and library keys alike)"
     mode: single
     fields:
       scenario:
         description: "Scenario name"
         example: "sauna"
-      preset_num:
-        description: "Preset number to lock"
-        example: "3"
+      key:
+        description: "Typed source key to lock"
+        example: "preset:3"
     sequence:
       # Read current state
       - action: shell_command.musiccast_randomization_read
@@ -1422,34 +1340,36 @@ script:
           code_normal: 'N'
           code_locked: 'L'
 
-      # Determine next state and find any existing lock
+      # Determine next state and find any existing lock. Unlocking always stores normal, so
+      # a library source whose randomize is X goes back to excluded, even if it was
+      # included before the lock. Intended: the row shows it at once and one tap includes it.
       - variables:
           state_map: "{{ ((read_response.stdout | default('{}')) | from_json) if (read_response.stdout | default('{}')) != '' else {} }}"
-          current_state: "{{ state_map.get(preset_num | string, code_normal) }}"
+          current_state: "{{ state_map.get(key, code_normal) }}"
           next_state: "{% if current_state == code_locked %}{{ code_normal }}{% else %}{{ code_locked }}{% endif %}"
           existing_lock: >
-            {%- set ns = namespace(lock_num=0) -%}
+            {%- set ns = namespace(lock_key='') -%}
             {%- for k, v in state_map.items() -%}
-            {%- if v == code_locked -%}{%- set ns.lock_num = k | int -%}{%- endif -%}
+            {%- if v == code_locked -%}{%- set ns.lock_key = k -%}{%- endif -%}
             {%- endfor -%}
-            {{ ns.lock_num }}
+            {{ ns.lock_key }}
 
-      # If locking and different preset already locked, unlock it first
+      # If locking and a different source is already locked, unlock it first
       - if:
           - condition: template
-            value_template: "{{ next_state == code_locked and existing_lock > 0 and existing_lock != preset_num | int }}"
+            value_template: "{{ next_state == code_locked and existing_lock != '' and existing_lock != key }}"
         then:
           - action: script.musiccast_set_favorite_state
             data:
               scenario: "{{ scenario }}"
-              preset_num: "{{ existing_lock }}"
-              state: "N"
+              key: "{{ existing_lock }}"
+              state: "{{ code_normal }}"
 
-      # Then set target preset to next_state
+      # Then set target source to next_state
       - action: script.musiccast_set_favorite_state
         data:
           scenario: "{{ scenario }}"
-          preset_num: "{{ preset_num }}"
+          key: "{{ key }}"
           state: "{{ next_state }}"
 
 # ================================================================
@@ -1459,21 +1379,25 @@ command_line:
   - sensor:
       name: "MusicCast Randomization Locks"
       unique_id: musiccast_randomization_locks
-      command: 'python3 /config/packages/musiccast/randomization_locks_reader.py'
+      command: 'python3 -B /config/packages/musiccast/randomization_locks_reader.py'
       json_attributes:
         - locks
+        - states
       value_template: "{{ value_json.locks | length }}"
-      # As close to "never" as command_line allows: presets_*.csv changes only when a favorite
-      # is locked or excluded from here, and those scripts refresh this sensor with
+      # As close to "never" as command_line allows: presets_*.csv changes only when a source
+      # is locked, excluded or included from here, or removed from the library, and those
+      # scripts refresh this sensor with
       # homeassistant.update_entity. media_players.yaml anchors the same value and explains it
       # in full; YAML anchors do not cross files, so this one is written out.
       scan_interval: 86400
-      # Reads all presets_*.csv files and finds locked preset per scenario
-      # Access via: state_attr('sensor.musiccast_randomization_locks', 'locks').get(scenario, 0)
-      # Value: count of scenarios that have a locked preset
+      # Reads all presets_*.csv files. Despite the name it holds every favorite state, not
+      # only locks: the dashboard reads per-favorite codes from `states`.
+      #   locks:  {scenario: source_key}           e.g. {"morning": "preset:4"}
+      #   states: {scenario: {source_key: code}}   e.g. {"kitchen": {"preset:5": "X"}}
+      # Value: count of scenarios that have a locked source
 
 # ================================================================
-# AUTOMATION: Refresh presets and randomization state on scenario change
+# AUTOMATION: Refresh presets on scenario change
 # ================================================================
 automation:
   - id: musiccast_refresh_master_presets
@@ -1487,15 +1411,3 @@ automation:
       - action: homeassistant.update_entity
         target:
           entity_id: sensor.musiccast_media_player_presets
-      # Load randomization state for the newly active scenario
-      - action: shell_command.musiccast_randomization_read
-        data:
-          scenario: "{{ states('input_text.musiccast_active_scenario') }}"
-        response_variable: rand_response
-      - variables:
-          rand_state: "{{ (rand_response.stdout | default('{}')) | from_json if (rand_response.stdout | default('{}')) != '' else {} }}"
-      - action: input_text.set_value
-        target:
-          entity_id: input_text.musiccast_presets_state
-        data:
-          value: "{{ rand_state | to_json }}"
