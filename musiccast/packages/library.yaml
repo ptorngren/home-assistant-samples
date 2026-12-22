@@ -232,16 +232,16 @@ script:
                 {{ (state_attr('sensor.musiccast_library', 'items') or [])
                    | selectattr('key', 'eq', playing.key) | map(attribute='label') | first | default(playing.key) }}
 
-  # Points the calling user's Spotify account at the active scenario's master, then opens Spotify's web
-  # player in a new tab of the calling browser (browser_id from browser_mod's fire-dom-event).
-  # HA's own media browser lists only the first 48 playlists; the web player lists all.
+  # Points the calling user's Spotify account at the active scenario's master, then opens the Spotify
+  # app via the spotify: link on the calling browser (browser_id from browser_mod's fire-dom-event).
+  # HA's own media browser lists only the first 48 playlists; the Spotify app lists all.
   # A master not among Spotify's devices ends in a notice and opens nothing.
   musiccast_browse_spotify:
     alias: "MusicCast: Browse Spotify on the master"
     mode: single
     fields:
       browser_id:
-        description: "browser_mod browser to open the media browser in"
+        description: "browser_mod browser to open Spotify on"
         example: "THIS"
     sequence:
       - action: script.musiccast_resolve_spotify_account
@@ -285,10 +285,10 @@ script:
       - action: browser_mod.javascript
         data:
           browser_id: "{{ browser_id }}"
-          code: "window.open('https://open.spotify.com', '_blank')"
+          code: "window.open('spotify:')"
 
   # Opens HA's Media page on the active scenario's master at its Server menu (the media
-  # servers the player reaches by DLNA), in a new tab of the calling browser (browser_id
+  # servers the player reaches by DLNA), in the current tab of the calling browser (browser_id
   # from browser_mod's fire-dom-event). With input_text.musiccast_server_browse_root set,
   # the master's menu is first walked to that folder and the page opens there (`<>0` = the
   # menu's current folder); a failed walk ends in a notice and the page opens at the Server
@@ -339,10 +339,10 @@ script:
               title: "MusicCast: Server browse root not reached"
               message: "{{ walk.reason }}; opened at the top of Server instead. Check the Server browse root in Settings."
 
-      - action: browser_mod.javascript
+      - action: browser_mod.navigate
         data:
           browser_id: "{{ browser_id }}"
-          code: "window.open('/media-browser/{{ master }}/directory,{{ target }}', '_blank')"
+          path: "/media-browser/{{ master }}/directory,{{ target }}"
 
   # Saves the Server folder the active master plays from into the library, labelled with
   # its last path segment. The path is read back from the master's Server menu
@@ -548,8 +548,8 @@ script:
               source: "{{ key }}"
               caption: "{{ label }}"
 
-  # Opens HA's Media page on the active scenario's master at its Net Radio menu, in a new
-  # tab of the calling browser (browser_id from browser_mod's fire-dom-event).
+  # Opens HA's Media page on the active scenario's master at its Net Radio menu, in the
+  # current tab of the calling browser (browser_id from browser_mod's fire-dom-event).
   musiccast_browse_netradio:
     alias: "MusicCast: Browse Net Radio on the master"
     mode: single
@@ -562,10 +562,10 @@ script:
           master: >-
             {% set scenario = states('input_text.musiccast_active_scenario') %}
             {{ (state_attr('sensor.musiccast_scenarios', 'scenarios') or {}).get(scenario, {}).get('master', '') }}
-      - action: browser_mod.javascript
+      - action: browser_mod.navigate
         data:
           browser_id: "{{ browser_id }}"
-          code: "window.open('/media-browser/{{ master }}/directory,input:net_radio', '_blank')"
+          path: "/media-browser/{{ master }}/directory,input:net_radio"
 
   musiccast_library_write:
     alias: "MusicCast: Change the source library"

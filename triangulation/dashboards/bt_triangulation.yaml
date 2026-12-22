@@ -21,6 +21,24 @@ _matrix:
   threshold_warning: &matrix_threshold_warning 0.3
   threshold_severe: &matrix_threshold_severe 0.6
 
+# Settings slider row (entities-card row; use as "- <<: *settings_slider" + entity + name)
+_settings_slider: &settings_slider
+  type: custom:hui-element
+  card_type: tile
+  color: primary
+  features_position: inline
+  features:
+    - type: numeric-input
+      style: slider
+  card_mod:
+    style: |
+      ha-card {
+        background: none !important;
+        border: none !important;
+        box-shadow: none !important;
+        overflow: visible !important;
+      }
+
 # Beacon state styling: Applied inline in template conditionals (see beacon_list_template filter)
 # Anchors cannot be used here because styling must be conditionally combined with other states (weak_signal, etc.)
 # in Jinja2 ternary expressions. The inline approach is more readable for conditional style chains.
@@ -1201,9 +1219,16 @@ views:
                 text: Reset every detection setting to the package defaults?
           - type: entities
             show_header_toggle: false
+            card_mod:
+              style: |
+                ha-card, #states, #states > * {
+                  overflow: visible !important;
+                }
             entities:
-              - input_number.bt_weak_signal_threshold
-              - entity: input_number.bt_rssi_tolerance
+              - <<: *settings_slider
+                entity: input_number.bt_weak_signal_threshold
+              - <<: *settings_slider
+                entity: input_number.bt_rssi_tolerance
                 name: "Signal Tolerance (±)"
               - input_boolean.bt_fingerprint_minmax_mode
               - input_boolean.bt_distance_weighted_scoring
@@ -1289,10 +1314,14 @@ views:
 
           - type: entities
             entities:
-              - entity: input_number.bt_diagnostic_location_count
+              - <<: *settings_slider
+                entity: input_number.bt_diagnostic_location_count
                 name: "Top locations"
             card_mod:
               style: |
+                ha-card, #states, #states > * {
+                  overflow: visible !important;
+                }
                 ha-card {
                   border: none;
                   box-shadow: none;

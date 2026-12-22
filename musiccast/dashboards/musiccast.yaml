@@ -28,6 +28,24 @@ icon_large: &icon_large 32px
 icon_medium: &icon_medium 28px
 icon_small: &icon_small 24px
 #
+# SETTINGS SLIDER ROW (entities-card row; use as "- <<: *settings_slider" + entity + name):
+settings_slider: &settings_slider
+  type: custom:hui-element
+  card_type: tile
+  color: primary
+  features_position: inline
+  features:
+    - type: numeric-input
+      style: slider
+  card_mod:
+    style: |
+      ha-card {
+        background: none !important;
+        border: none !important;
+        box-shadow: none !important;
+        overflow: visible !important;
+      }
+#
 # RANDOMIZATION STATE CODES (for preset lock/exclude status):
 # ⚠️  SOURCE OF TRUTH: packages/musiccast/mixer.yaml (RANDOMIZATION STATE CONSTANTS section)
 #     These must match the codes defined there. If they change in mixer.yaml, update here too.
@@ -111,7 +129,8 @@ decluttering_templates:
         card:
           - border-radius: 8px
           - padding: 4px 8px
-          - height: 45px
+          # Lets the volume slider's drag tooltip extend above the row
+          - overflow: visible
           - background-color: |
               [[[
                 if (entity.state === 'unavailable') return variables.disabled_bg;
@@ -126,7 +145,7 @@ decluttering_templates:
               ]]]
         grid:
           - grid-template-areas: '"i n controls"'
-          - grid-template-columns: 35px minmax(60px, 1fr) 1.5fr
+          - grid-template-columns: 35px minmax(60px, 1fr) 2.5fr
           - align-items: center
         icon:
           - width: 20px
@@ -156,11 +175,16 @@ decluttering_templates:
                 - box-shadow: none
                 - border: none
                 - padding: 0
+                - overflow: visible
               grid:
                 - grid-template-areas: '"mute slider volume restart"'
                 - grid-template-columns: 35px 1fr 35px 30px
                 - column-gap: 5px
                 - align-items: center
+              custom_fields:
+                slider:
+                  - justify-self: stretch
+                  - min-width: 0
             custom_fields:
               mute:
                 card:
@@ -194,17 +218,42 @@ decluttering_templates:
               # Volume slider bound to volume_level attribute
               slider:
                 card:
-                  type: custom:slider-entity-row
+                  type: tile
                   entity: '[[entity]]'
-                  full_row: true
                   hide_state: true
-                  attribute: volume_level
+                  features_position: inline
+                  features:
+                    - type: media-player-volume-slider
+                  card_mod:
+                    style:
+                      .: |
+                        ha-card {
+                          background: none !important;
+                          border: none !important;
+                          box-shadow: none !important;
+                        }
+                        ha-tile-icon, ha-tile-info {
+                          display: none !important;
+                        }
+                        hui-card-features {
+                          flex: 1 1 auto !important;
+                          width: 100%;
+                          padding: 0 !important;
+                        }
+                      ha-tile-container $: |
+                        .content {
+                          display: none !important;
+                        }
+                      hui-card-features $ hui-card-feature $ hui-media-player-volume-slider-card-feature $: |
+                        ha-control-button {
+                          display: none !important;
+                        }
               # Volume percentage display
               volume: |
                 [[[
                   const vol = entity.attributes.volume_level;
                   const volStr = vol === undefined || vol === null ? '—' : Math.round(vol * 100) + '%';
-                  return `<div style="text-align: center; font-size: 11px; font-weight: 600; color: #000000; padding: 0 5px;">${volStr}</div>`;
+                  return `<div style="text-align: right; font-size: 11px; font-weight: 600; color: #000000; padding: 0 5px;">${volStr}</div>`;
                 ]]]
               restart:
                 card:
@@ -1212,32 +1261,59 @@ views:
             {{ ns.cards | to_json }}
 
       # --- NOW PLAYING ---
-      - type: custom:config-template-card
-        entities:
-          - sensor.musiccast_scenario_now_playing
-        card:
-          type: custom:mini-media-player
-          entity: ${states['sensor.musiccast_scenario_now_playing'].attributes.master || states['group.musiccast_players']?.attributes?.entity_id?.[0]}
-          artwork: material
-          speaker_group:
-            platform: media_player
-          hide:
-            power: true
-            source: true
-            sound_mode: true
-          card_mod:
-            # Hide while the group is being rebuilt (NOT for the whole of
-            # scenario_updating — that stays up through the device settle, by which
-            # time the music is correct), or if the master attribute is missing/empty
-            style: |
-              :host {
+      # Hidden while the group is being rebuilt (NOT for the whole of
+      # scenario_updating - that stays up through the device settle, by which
+      # time the music is correct), or if the master attribute is missing/empty
+      - type: conditional
+        conditions:
+          - condition: template
+            value_template: >
               {% set master = state_attr('sensor.musiccast_scenario_now_playing', 'master') %}
-              {% set updating = is_state('input_boolean.musiccast_activation_in_progress', 'on') %}
-                {% if updating or master is none or master == "" %}
-                  display: none !important;
-                {% endif %}
-              }
-
+              {{ not is_state('input_boolean.musiccast_activation_in_progress', 'on')
+                 and master is not none and master != "" }}
+        card:
+          type: custom:config-template-card
+          entities:
+            - sensor.musiccast_scenario_now_playing
+          card:
+            type: vertical-stack
+            cards:
+              - type: custom:mini-media-player
+                entity: ${states['sensor.musiccast_scenario_now_playing'].attributes.master || states['group.musiccast_players']?.attributes?.entity_id?.[0]}
+                artwork: material
+                speaker_group:
+                  platform: media_player
+                hide:
+                  power: true
+                  source: true
+                  sound_mode: true
+                  volume: true
+              # Volume slider that lets vertical swipes scroll the page
+              - type: tile
+                entity: ${states['sensor.musiccast_scenario_now_playing'].attributes.master || states['group.musiccast_players']?.attributes?.entity_id?.[0]}
+                hide_state: true
+                features_position: inline
+                features:
+                  - type: media-player-volume-slider
+                card_mod:
+                  style:
+                    .: |
+                      ha-card {
+                        background: none !important;
+                        border: none !important;
+                        box-shadow: none !important;
+                      }
+                      ha-tile-icon, ha-tile-info {
+                        display: none !important;
+                      }
+                      hui-card-features {
+                        flex: 1 1 auto !important;
+                        width: 100%;
+                      }
+                    ha-tile-container $: |
+                      .content {
+                        display: none !important;
+                      }
       # --- PRESET LIST ---
       - type: conditional
         conditions:
@@ -1499,6 +1575,9 @@ views:
             # ⚠️ Positional: it dims the tenth row, so it tracks the order below.
             card_mod:
               style: |
+                ha-card, #states, #states > * {
+                  overflow: visible !important;
+                }
                 .card-header {
                   font-size: 13px;
                   font-weight: 600;
@@ -1512,21 +1591,29 @@ views:
                   }
                 {% endif %}
             entities:
-              - entity: input_number.musiccast_device_settle
+              - <<: *settings_slider
+                entity: input_number.musiccast_device_settle
                 name: Settle between steps
-              - entity: input_number.musiccast_activation_settle
+              - <<: *settings_slider
+                entity: input_number.musiccast_activation_settle
                 name: Trust players after
-              - entity: input_number.musiccast_dropout_debounce
+              - <<: *settings_slider
+                entity: input_number.musiccast_dropout_debounce
                 name: Trust dropout after
-              - entity: input_number.musiccast_player_settle_timeout
+              - <<: *settings_slider
+                entity: input_number.musiccast_player_settle_timeout
                 name: Wait at most
-              - entity: input_number.musiccast_scenario_guard_timeout
+              - <<: *settings_slider
+                entity: input_number.musiccast_scenario_guard_timeout
                 name: Drop scenario lock after
-              - entity: input_number.musiccast_activation_timeout
+              - <<: *settings_slider
+                entity: input_number.musiccast_activation_timeout
                 name: Report failure after
-              - entity: input_number.musiccast_offline_timeout
+              - <<: *settings_slider
+                entity: input_number.musiccast_offline_timeout
                 name: Report offline player after
-              - entity: input_number.musiccast_max_volume
+              - <<: *settings_slider
+                entity: input_number.musiccast_max_volume
                 name: Max volume
               - entity: input_boolean.musiccast_shuffle
                 name: Shuffle playlists
@@ -1556,6 +1643,9 @@ views:
                    renders larger than that and inverts the hierarchy. Repeated on the
                    Scenarios card: card-mod styles are strings, so there is nothing
                    to share them through. */
+                ha-card, #states, #states > * {
+                  overflow: visible !important;
+                }
                 .card-header {
                   font-size: 13px;
                   font-weight: 600;
@@ -1571,17 +1661,23 @@ views:
             entities:
               - entity: input_boolean.musiccast_auto_recovery
                 name: Auto-recover
-              - entity: input_number.musiccast_silence_debounce
+              - <<: *settings_slider
+                entity: input_number.musiccast_silence_debounce
                 name: Fix silence after
-              - entity: input_number.musiccast_recovery_max_attempts
+              - <<: *settings_slider
+                entity: input_number.musiccast_recovery_max_attempts
                 name: Max attempts
-              - entity: input_number.musiccast_recovery_settle
+              - <<: *settings_slider
+                entity: input_number.musiccast_recovery_settle
                 name: Recheck after
-              - entity: input_number.musiccast_relink_gap
+              - <<: *settings_slider
+                entity: input_number.musiccast_relink_gap
                 name: Re-link after
-              - entity: input_number.musiccast_relink_verify
+              - <<: *settings_slider
+                entity: input_number.musiccast_relink_verify
                 name: Check re-link after
-              - entity: input_number.musiccast_recovery_popup_timeout
+              - <<: *settings_slider
+                entity: input_number.musiccast_recovery_popup_timeout
                 name: Close popup after
 
           # Reports on recovery, so it sits with it and dims with it: the failure counts

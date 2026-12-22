@@ -107,7 +107,7 @@ it, so the package does nothing without it.
 see [hacs.xyz](https://hacs.xyz) for its own instructions. Once it is in place, HACS opens from the
 **sidebar**.
 
-All seven are **frontend plugins** rather than integrations, so they are found under HACS →
+All eight are **frontend plugins** rather than integrations, so they are found under HACS →
 *Frontend* (in older HACS versions; current releases present one combined list). The exception is
 `browser-mod`, which is both — see the note below.
 
@@ -120,6 +120,7 @@ All seven are **frontend plugins** rather than integrations, so they are found u
 | `stack-in-card` | Grouping cards into single bordered blocks |
 | `browser-mod` | Range Editor popup, capture confirmations, and the browser id that attributes a capture to the device that ran it |
 | `card-mod` | CSS styling for cards |
+| `hui-element` | Swipe-safe tile sliders for setting numerical values |
 
 ⚠️ **`browser-mod` needs a second step the others do not.** It is an integration as well as a card, so
 after installing it from HACS you must also add it under **Settings → Devices & Services → Add

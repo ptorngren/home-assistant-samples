@@ -170,7 +170,7 @@ is `browser-mod`, which is both — see the note under the table.
 | `decluttering-card` | Reusable card templates (reduces dashboard YAML size) |
 | `mini-media-player` | Compact media player card in Now Playing view |
 | `config-template-card` | Template-based card re-rendering for live updates |
-| `slider-entity-row` | Volume slider in player cards |
+| `hui-element` | Swipe-safe tile sliders for setting numerical values |
 | `browser-mod` | Scenario editor popup (create/edit/delete scenarios) |
 | `card-mod` | CSS styling for cards |
 
